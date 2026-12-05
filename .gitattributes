@@ -1,0 +1,3 @@
+# The checksum manifest must stay byte-identical to what sha256sum expects,
+# so it keeps LF line endings even on a Windows checkout.
+SHA256SUMS text eol=lf

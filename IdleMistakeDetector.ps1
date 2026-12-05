@@ -41,6 +41,82 @@ param(
     [switch]$DryRun
 )
 
+# -----------------------------------------------------------------
+# INTEGRITY CHECK
+#
+# When NightWatch is installed, the runtime lives in a folder only
+# administrators can write, and the installer records a SHA-256 of
+# every file in install-manifest.json. This script verifies its own
+# hash before it decides anything, so a tampered copy of the sentinel
+# is refused instead of being trusted to power the machine off.
+#
+# Running straight out of the extracted zip has no manifest and the
+# check is skipped - that is portable mode, not an installed copy.
+# -----------------------------------------------------------------
+function Test-SelfIntegrity {
+    $manifestPath = Join-Path $PSScriptRoot "install-manifest.json"
+    if (-not (Test-Path -LiteralPath $manifestPath)) { return $true }
+    try {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    $expected = $null
+    $prop = $manifest.PSObject.Properties['IdleMistakeDetector.ps1']
+    if ($null -ne $prop) { $expected = $prop.Value }
+    if (-not $expected) { return $false }
+    $actual = $null
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $stream = [System.IO.File]::OpenRead($PSCommandPath)
+            try {
+                $actual = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+            } finally { $stream.Dispose() }
+        } finally { $sha.Dispose() }
+    } catch {
+        return $false
+    }
+    return ($actual -eq ([string]$expected).ToLowerInvariant())
+}
+
+if (-not (Test-SelfIntegrity)) {
+    # Fail SAFE, not open. A sentinel that refuses to run leaves the
+    # machine on; it never powers a PC off because a check failed.
+    [Console]::Error.WriteLine("NightWatch: integrity check FAILED for $PSCommandPath - the sentinel will not run. Re-run the installer to restore a verified copy.")
+    exit 3
+}
+
+# -----------------------------------------------------------------
+# SINGLE INSTANCE
+#
+# The scheduled task's action is wscript.exe, which spawns this
+# detector and exits within milliseconds. The scheduler therefore
+# never sees a running instance, so "IgnoreNew" does not apply and a
+# second detector can start while the first is still in its ~45 second
+# alarm. Two detectors racing on the same idle_state.json can push
+# the tracked clock backwards and reset the 30-minute threshold.
+#
+# A named mutex makes the second one exit instead. Local\ is the right
+# scope: the detector and the dialog run in the same session as the
+# same user, and elevation does not create a new session.
+# -----------------------------------------------------------------
+$script:InstanceMutex = $null
+try {
+    $createdNew = $false
+    $script:InstanceMutex = New-Object System.Threading.Mutex($false, 'Local\NightWatchSentinel', [ref]$createdNew)
+    if (-not $script:InstanceMutex.WaitOne(0)) {
+        # Another detector is already running. There is nothing to add.
+        try { $script:InstanceMutex.ReleaseMutex() } catch {}
+        try { $script:InstanceMutex.Dispose() } catch {}
+        $script:InstanceMutex = $null
+        exit 0
+    }
+} catch {
+    # A mutex we cannot take is not a reason to stop the sentinel.
+    $script:InstanceMutex = $null
+}
+
 # 1. Compile Win32 LastInputInfo if not already loaded
 if (-not ([System.Management.Automation.PSTypeName]'Win32Idle').Type) {
     Add-Type @'
@@ -57,11 +133,28 @@ public class Win32Idle {
     [DllImport("user32.dll")]
     public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
 
+    [DllImport("kernel32.dll")]
+    static extern ulong GetTickCount64();
+
     public static uint GetIdleTimeMs() {
         LASTINPUTINFO lii = new LASTINPUTINFO();
         lii.cbSize = (uint)Marshal.SizeOf(lii);
         if (!GetLastInputInfo(ref lii)) return 0;
         return (uint)Environment.TickCount - lii.dwTime;
+    }
+
+    /// <summary>
+    /// Milliseconds since boot, in 64 bits.
+    ///
+    /// Environment.TickCount is a signed 32-bit int that wraps every 24.8
+    /// days, and widening the wrapped value to long leaves it NEGATIVE.
+    /// Every "is this break still from the current boot session?"
+    /// comparison then fails the wrong way, so a break that is running
+    /// gets discarded and the machine shuts down the user sitting on it.
+    /// The C# side uses the same GetTickCount64 call, so both agree.
+    /// </summary>
+    public static long GetUptimeMs() {
+        return (long)GetTickCount64();
     }
 }
 '@
@@ -282,16 +375,103 @@ $targetIdleSeconds = 1800 # 30 minutes exact
 
 # Current OS boot uptime in ms. Resets to ~0 on restart/shutdown, keeps
 # increasing across sleep and hibernate. This is the boot-session fingerprint.
-$currentUptimeMs = [long][Environment]::TickCount
+#
+# GetTickCount64, NOT Environment.TickCount. TickCount is a signed 32-bit
+# int and wraps every 24.8 days; casting the wrapped value to [long] leaves
+# it NEGATIVE, and every "is this break still from the current boot session?"
+# comparison then fails the wrong way - so a break that is running gets
+# discarded and the machine shuts down the user who is sitting on it.
+# The C# side calls the same GetTickCount64, so both agree.
+$currentUptimeMs = [Win32Idle]::GetUptimeMs()
 
-$dataDir = "C:\ProgramData\NightWatch"
-if (-not (Test-Path $dataDir)) {
+# -----------------------------------------------------------------
+# WHERE THE STATE LIVES
+#
+# The state used to live in C:\ProgramData\NightWatch, which is a
+# MACHINE-WIDE folder. To let a non-elevated run append to the log,
+# the installer had to grant BUILTIN\Users full control on that folder
+# - and that grant let ANY local account rewrite break_state.json.
+# A forged break state ("Active": true, expiry in 2099) switches the
+# whole safety feature off. A forged idle_state.json rewrites the idle
+# clock. A forged log rewrites the audit trail of what the sentinel did.
+#
+# The state now lives in the signed-in user's own profile, whose ACL
+# already grants write access to that user, SYSTEM and the
+# administrators - and to nobody else. The legacy machine-wide folder
+# is still read once, so a break that is already running survives the
+# move.
+# -----------------------------------------------------------------
+$legacyDataDir = "C:\ProgramData\NightWatch"
+
+function Get-NightWatchDataDir {
+    $local = $null
+    try { $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData) } catch {}
+    if (-not $local) { $local = $env:LOCALAPPDATA }
+    if (-not $local -and $env:USERPROFILE) { $local = Join-Path $env:USERPROFILE "AppData\Local" }
+    if (-not $local) { $local = $env:TEMP }
+    return (Join-Path $local "NightWatch")
+}
+
+$dataDir = Get-NightWatchDataDir
+if (-not (Test-Path -LiteralPath $dataDir)) {
     try { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null } catch {}
 }
 $stateFile = Join-Path $dataDir "break_state.json"
 $idleStateFile = Join-Path $dataDir "idle_state.json"
 $logFile = Join-Path $dataDir "mistake_detector.log"
 $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+# -----------------------------------------------------------------
+# ATOMIC STATE WRITES
+#
+# Set-Content truncates the file and then writes it. A crash, a power
+# cut or a full disk between those two steps leaves a half-written
+# JSON file. The break state is then unreadable, the break is thrown
+# away, and the machine shuts down a user who is sitting on a break.
+#
+# Every state file is therefore written to a temporary name in the same
+# folder and then moved over the target. The move is a rename within
+# one directory, so the file is either the old one or the new one -
+# never half of either.
+# -----------------------------------------------------------------
+function Write-JsonAtomic {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)]$Object
+    )
+    # Refuse to write through a reparse point. A symlink planted in a
+    # writable folder would otherwise turn this elevated write into an
+    # arbitrary-file overwrite, because Set-Content and WriteAllText
+    # both follow the link.
+    try {
+        $fi = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to write through a reparse point: $Path"
+        }
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        # No file yet - that is the normal case, not a problem.
+    }
+
+    $json = $Object | ConvertTo-Json
+    # A UNIQUE temp name. The dialog and this sentinel both write the
+    # same state file, and a fixed name means one can move the other's
+    # half-written content into place.
+    $tmp = "$Path.$PID.$([guid]::NewGuid().ToString('N')).tmp"
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($tmp, $json, $utf8)
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            [System.IO.File]::Replace($tmp, $Path, $null)
+        } else {
+            [System.IO.File]::Move($tmp, $Path)
+        }
+    } catch {
+        # Replace() can fail on odd filesystems. Fall back to a plain
+        # move, which is still better than truncating the target.
+        try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop } catch {}
+        [System.IO.File]::Move($tmp, $Path)
+    }
+}
 
 # Write a log line. If the primary log is denied (e.g. running as a non-admin
 # user with the default ProgramData ACL), fall back to %TEMP% so a warning is
@@ -301,6 +481,11 @@ $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 # started. Every line used to carry the script's start time, so a run that
 # took a minute looked like it had all happened in the same second and the
 # log could not be used to tell how long anything actually took.
+# The log is appended to on every idle check, so without a cap it grows
+# forever on a machine that is left switched on. One previous generation
+# is kept - enough to see what happened just before a shutdown.
+$script:LogMaxBytes = 2MB
+
 function Write-Log {
     param([string]$Message)
     $line = "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] $Message"
@@ -308,6 +493,18 @@ function Write-Log {
     foreach ($f in $candidates) {
         try {
             Add-Content -Path $f -Value $line -ErrorAction Stop
+            # Rotate once the file passes the cap.
+            try {
+                $fi = Get-Item -LiteralPath $f -ErrorAction Stop
+                if ($fi.Length -gt $script:LogMaxBytes) {
+                    $old = "$f.1"
+                    if (Test-Path -LiteralPath $old) {
+                        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+                    }
+                    Move-Item -LiteralPath $f -Destination $old -Force -ErrorAction SilentlyContinue
+                    New-Item -ItemType File -Path $f -Force | Out-Null
+                }
+            } catch {}
             return
         } catch {}
     }
@@ -317,60 +514,129 @@ function Write-Log {
 
 # -----------------------------------------------------------------
 # BREAK STATE RESOLUTION (single source of truth: break_state.json)
-# A break is only honoured when BOTH hold:
-#   a) it was created in the CURRENT boot session, and
-#   b) its duration has not elapsed yet.
+# A break is only honoured when ALL of these hold:
+#   a) the file parses as JSON and every field has the expected TYPE,
+#   b) it was created in the CURRENT boot session, and
+#   c) its duration has not elapsed yet.
+#
+# The TYPE check is not fussiness. PowerShell casts ANY non-empty
+# string to $true, so "Active": "false" would be read as an ACTIVE
+# break - and an active break with a far-future expiry disables the
+# sentinel for good. Anything that is not exactly what is expected
+# discards the break instead of trusting it.
 # -----------------------------------------------------------------
+
+function ConvertTo-ValidBreakState {
+    param($Raw)
+    # $Raw: the parsed JSON object, or $null.
+    # Returns a hashtable with Active/BootUptimeMs/ExpiresAt/
+    # DurationMinutes, or $null when the file cannot be trusted.
+    if ($null -eq $Raw) { return $null }
+    if (-not ($Raw -is [psobject])) { return $null }
+
+    $activeProp = $Raw.PSObject.Properties['Active']
+    if ($null -eq $activeProp) { return $null }
+    # A quoted "false" is a STRING, and [bool]"false" is $true.
+    if ($activeProp.Value -isnot [bool]) { return $null }
+
+    $upProp = $Raw.PSObject.Properties['BootUptimeMs']
+    if ($null -eq $upProp) { return $null }
+    if ($upProp.Value -is [bool] -or $upProp.Value -is [string]) { return $null }
+    $storedUptime = [long]0
+    if (-not [long]::TryParse([string]$upProp.Value, [ref]$storedUptime)) { return $null }
+
+    $expProp = $Raw.PSObject.Properties['ExpiresAt']
+    if ($null -eq $expProp) { return $null }
+    # ConvertFrom-Json turns an ISO-8601 string into a DateTime, so a
+    # date is accepted as a DateTime or as a string - but NOT as a
+    # number or a boolean, which is where a forged value would hide.
+    $expiry = [datetime]::MinValue
+    if ($expProp.Value -is [datetime]) {
+        $expiry = [datetime]$expProp.Value
+    } elseif ($expProp.Value -is [string]) {
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $parsed = [datetime]::TryParseExact($expProp.Value, "o", $inv, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$expiry)
+        if (-not $parsed) {
+            $parsed = [datetime]::TryParse($expProp.Value, $inv, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$expiry)
+        }
+        if (-not $parsed) { return $null }
+    } else {
+        return $null
+    }
+
+    # A break may not claim more than 24 hours of remaining validity.
+    # The dialog never offers more than 1440 minutes, so a state that
+    # does is not one of ours - it is the shape a forged "switch the
+    # sentinel off for good" file takes.
+    if (($expiry - (Get-Date)) -gt [TimeSpan]::FromHours(24)) { return $null }
+
+    $duration = 0
+    $durProp = $Raw.PSObject.Properties['DurationMinutes']
+    if ($null -ne $durProp -and $durProp.Value -isnot [bool] -and $durProp.Value -isnot [string]) {
+        $d = 0
+        if ([int]::TryParse([string]$durProp.Value, [ref]$d) -and $d -gt 0 -and $d -le 1440) { $duration = $d }
+    }
+
+    $stamp = ""
+    $tsProp = $Raw.PSObject.Properties['Timestamp']
+    if ($null -ne $tsProp -and $tsProp.Value -is [string]) { $stamp = $tsProp.Value }
+
+    return @{
+        Active          = [bool]$activeProp.Value
+        BootUptimeMs    = $storedUptime
+        ExpiresAt       = $expiry
+        DurationMinutes = $duration
+        Timestamp       = $stamp
+    }
+}
 $isBreakActive = $false
 $clearReason = $null
-$json = $null
+$breakState = $null
+$breakSource = $null
 
-if (Test-Path $stateFile) {
-    try {
-        $json = Get-Content $stateFile -Raw | ConvertFrom-Json
-    } catch { $json = $null }
+# The current per-user state wins. The legacy machine-wide folder is
+# consulted ONLY when the per-user file does not exist yet, so an
+# upgrade does not silently throw away a break that is already running.
+$stateCandidates = @()
+if (Test-Path -LiteralPath $stateFile) {
+    $stateCandidates += $stateFile
+} elseif (Test-Path -LiteralPath (Join-Path $legacyDataDir "break_state.json")) {
+    $stateCandidates += (Join-Path $legacyDataDir "break_state.json")
 }
 
-if ($json -and [bool]$json.Active) {
+foreach ($cand in $stateCandidates) {
+    $raw = $null
+    try {
+        $raw = Get-Content -LiteralPath $cand -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        $raw = $null
+    }
+    $parsed = ConvertTo-ValidBreakState $raw
+    if ($parsed) {
+        $breakState = $parsed
+        $breakSource = $cand
+        break
+    }
+    $clearReason = "Break state is unreadable or malformed. Break discarded for safety."
+}
+
+if ($breakState -and $breakState.Active) {
     $isBreakActive = $true
 
     # (a) Boot-session check. Stored uptime greater than current uptime means
     # the machine rebooted after the break was created, so it is stale.
     # Sleep/hibernate keep uptime monotonic, so those breaks stay valid.
-    if ($null -eq $json.BootUptimeMs) {
-        # Legacy state with no boot fingerprint: cannot prove it is current.
+    if ($breakState.BootUptimeMs -gt $currentUptimeMs) {
         $isBreakActive = $false
-        $clearReason = "Break state predates boot-session tracking. Break discarded."
-    } else {
-        $storedUptime = [long]$json.BootUptimeMs
-        if ($storedUptime -gt $currentUptimeMs) {
-            $isBreakActive = $false
-            $clearReason = "PC was restarted or shut down since this break was set. Break discarded."
-        }
+        $clearReason = "PC was restarted or shut down since this break was set. Break discarded."
     }
 
     # (b) Duration expiry check. Evaluated independently of (a) so a break is
     # still cleared for expiry even if the boot check already flagged it.
-    if ($json.ExpiresAt) {
-        try {
-            $expiry = [DateTime]$json.ExpiresAt
-            if ((Get-Date) -gt $expiry) {
-                $isBreakActive = $false
-                if (-not $clearReason) {
-                    $clearReason = "Break duration of $($json.DurationMinutes) min has elapsed. Auto-disabled."
-                }
-            }
-        } catch {
-            # Unparseable expiry: treat the break as expired rather than trust it.
-            $isBreakActive = $false
-            if (-not $clearReason) {
-                $clearReason = "Break expiry time unreadable. Break discarded for safety."
-            }
-        }
-    } else {
+    if ((Get-Date) -gt $breakState.ExpiresAt) {
         $isBreakActive = $false
         if (-not $clearReason) {
-            $clearReason = "Break state is missing an expiration timestamp. Break discarded for safety."
+            $clearReason = "Break duration of $($breakState.DurationMinutes) min has elapsed. Auto-disabled."
         }
     }
 }
@@ -378,16 +644,37 @@ if ($json -and [bool]$json.Active) {
 # Persist the cleared state once, so later runs agree and the toggle button
 # reflects reality. Guarded so this only happens on the transition.
 # NOTE: the state write and the log append are deliberately SEPARATE try blocks.
-# The log lives in ProgramData and can be locked/unwritable (e.g. while another
-# instance holds it). If both shared one try, a failing log append would abort
-# the block BEFORE the state was flushed, leaving a stale break "active" forever
-# and silently swallowed by the catch.
-if ($clearReason -and (Test-Path $stateFile)) {
-    try {
-        $cleared = @{ Active = $false; Timestamp = (Get-Date).ToString("o"); Mode = "AutoCleared" }
-        $cleared | ConvertTo-Json | Set-Content -Path $stateFile -Force
-    } catch {
-        # Could not persist; treat the break as inactive for this run anyway.
+# The log lives in the user's own profile and can be locked/unwritable (e.g.
+# while another instance holds it). If both shared one try, a failing log
+# append would abort the block BEFORE the state was flushed, leaving a stale
+# break "active" forever and silently swallowed by the catch.
+if ($clearReason -and $breakSource) {
+    # Compare-and-swap. If the file changed since we read it, someone
+    # else wrote it - most likely the user just started a NEW break
+    # while this run was deciding the old one was stale. Writing the
+    # cleared state now would wipe that break and the machine would
+    # power off while the user believes a break is running.
+    $stillOurs = $true
+    if ($breakState) {
+        try {
+            $current = Get-Content -LiteralPath $breakSource -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $curStamp = ""
+            $p = $current.PSObject.Properties['Timestamp']
+            if ($null -ne $p -and $p.Value -is [string]) { $curStamp = $p.Value }
+            if ($curStamp -ne $breakState.Timestamp) { $stillOurs = $false }
+        } catch {
+            $stillOurs = $false
+        }
+    }
+
+    if ($stillOurs) {
+        try {
+            Write-JsonAtomic -Path $stateFile -Object @{ Active = $false; Timestamp = (Get-Date).ToString("o"); Mode = "AutoCleared" }
+        } catch {
+            # Could not persist; treat the break as inactive for this run anyway.
+        }
+    } else {
+        try { Write-Log "BREAK NOT CLEARED: the break state changed while it was being checked, so it was left alone." } catch {}
     }
     try {
         Write-Log "BREAK CLEARED: $clearReason"
@@ -414,8 +701,8 @@ if ($clearReason -and (Test-Path $stateFile)) {
 $lockedNow = [NightWatchSession]::IsLocked()
 
 $idleState = $null
-if (Test-Path $idleStateFile) {
-    try { $idleState = Get-Content $idleStateFile -Raw | ConvertFrom-Json } catch { $idleState = $null }
+if (Test-Path -LiteralPath $idleStateFile) {
+    try { $idleState = Get-Content -LiteralPath $idleStateFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { $idleState = $null }
 }
 
 $effectiveIdleSeconds = $winIdleSeconds
@@ -428,11 +715,48 @@ if ($idleState) {
     $prevWinIdleSeconds = 0
     $prevLocked         = $false
     $elapsedSeconds     = 0
-    try { $prevBootUptimeMs   = [long]$idleState.BootUptimeMs } catch {}
-    try { $prevIdleSeconds    = [double]$idleState.IdleSeconds } catch {}
-    try { $prevWinIdleSeconds = [double]$idleState.WinIdleSeconds } catch {}
-    try { $prevLocked         = [bool]$idleState.Locked } catch {}
-    try { $elapsedSeconds     = ((Get-Date) - [DateTime]$idleState.UpdatedAt).TotalSeconds } catch {}
+
+    # Every field is read with its TYPE checked. [bool]"false" is $true in
+    # PowerShell, so a Locked field that arrived as the string "false"
+    # would be read as LOCKED - and then the "the user unlocked the screen,
+    # reset the clock" branch never fires and the alarm goes off while
+    # somebody is sitting right there.
+    $prop = $idleState.PSObject.Properties['BootUptimeMs']
+    if ($null -ne $prop -and $prop.Value -isnot [bool] -and $prop.Value -isnot [string]) {
+        $v = [long]0
+        if ([long]::TryParse([string]$prop.Value, [ref]$v)) { $prevBootUptimeMs = $v }
+    }
+    $prop = $idleState.PSObject.Properties['IdleSeconds']
+    if ($null -ne $prop -and $prop.Value -isnot [bool] -and $prop.Value -isnot [string]) {
+        $v = [double]0
+        if ([double]::TryParse([string]$prop.Value, [ref]$v)) { $prevIdleSeconds = $v }
+    }
+    $prop = $idleState.PSObject.Properties['WinIdleSeconds']
+    if ($null -ne $prop -and $prop.Value -isnot [bool] -and $prop.Value -isnot [string]) {
+        $v = [double]0
+        if ([double]::TryParse([string]$prop.Value, [ref]$v)) { $prevWinIdleSeconds = $v }
+    }
+    $prop = $idleState.PSObject.Properties['Locked']
+    if ($null -ne $prop -and $prop.Value -is [bool]) { $prevLocked = $prop.Value }
+    $prop = $idleState.PSObject.Properties['UpdatedAt']
+    if ($null -ne $prop) {
+        # ConvertFrom-Json hands back a DateTime for an ISO-8601 string,
+        # so a date arrives as a DateTime or as a string - never as a
+        # number or a boolean.
+        $ts = [datetime]::MinValue
+        $tsOk = $false
+        if ($prop.Value -is [datetime]) {
+            $ts = [datetime]$prop.Value
+            $tsOk = $true
+        } elseif ($prop.Value -is [string]) {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $tsOk = [datetime]::TryParseExact($prop.Value, "o", $inv, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$ts)
+            if (-not $tsOk) {
+                $tsOk = [datetime]::TryParse($prop.Value, $inv, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$ts)
+            }
+        }
+        if ($tsOk) { $elapsedSeconds = ((Get-Date) - $ts).TotalSeconds }
+    }
     if ($elapsedSeconds -lt 0) { $elapsedSeconds = 0 }
 
     if ($prevBootUptimeMs -gt $currentUptimeMs) {
@@ -470,13 +794,13 @@ if ($idleState) {
 function Save-IdleState {
     param([double]$IdleSeconds, [bool]$Locked)
     try {
-        @{
+        Write-JsonAtomic -Path $idleStateFile -Object @{
             IdleSeconds    = [Math]::Round($IdleSeconds, 1)
             WinIdleSeconds = [Math]::Round($winIdleSeconds, 1)
             Locked         = $Locked
             BootUptimeMs   = $currentUptimeMs
             UpdatedAt      = (Get-Date).ToString("o")
-        } | ConvertTo-Json | Set-Content -Path $idleStateFile -Force
+        }
     } catch {}
 }
 
@@ -643,7 +967,43 @@ if ($DryRun) {
     exit 0
 }
 
-$logMsg = "SHUTTING DOWN: Warning beeps expired without response. PC protecting battery & SSD."
-Write-Log $logMsg
+# A machine with no audio output, an exclusive-mode device, or a muted
+# "System sounds" volume produces no tone at all - waveOutOpen fails,
+# the Console.Beep fallback obeys the muted system volume, and the
+# SystemSounds fallback is mute-able too. Shutting the machine down
+# after a warning nobody could hear is the worst outcome: the user
+# never got the chance to react. If nothing was audible, leave the
+# machine on and say so.
+if ($alarm.TonesPlayed -eq 0) {
+    Write-Log "NOT SHUTTING DOWN: the warning alarm produced no audible tone (no audio output, or the system volume is muted). The machine stays on so the user can respond."
+    Save-IdleState -IdleSeconds 0 -Locked ([NightWatchSession]::IsLocked())
+    exit 0
+}
 
-shutdown.exe /s /f /t 0
+$lockedAtShutdown = [NightWatchSession]::IsLocked()
+$shutdownExe = Join-Path $env:SystemRoot "System32\shutdown.exe"
+if (-not (Test-Path -LiteralPath $shutdownExe)) {
+    $shutdownExe = "shutdown.exe"
+}
+
+if ($lockedAtShutdown) {
+    # The session is LOCKED: the screen is off and nobody is looking at
+    # it, so the machine is draining its battery for nothing. A forced
+    # shutdown is the right call, and it is what the product promises.
+    $logMsg = "SHUTTING DOWN: the session is locked (you are away) and the warning alarm expired. Forcing the shutdown to protect the battery and SSD."
+    Write-Log $logMsg
+    & $shutdownExe /s /f /t 0 /d p:4:1
+} else {
+    # The session is UNLOCKED: a person MAY be at the machine - watching
+    # a film, thinking, or asleep at the desk with the screen on. Thirty
+    # seconds of no mouse movement does not distinguish those from being
+    # away, so the machine is shut down GRACEFULLY instead:
+    #   * no /f, so nothing is force-killed and unsaved work survives,
+    #   * /t 60, so applications get a minute to close and the user gets
+    #     a visible countdown,
+    #   * and if an application refuses to close, Windows holds the
+    #     shutdown off and the machine stays on.
+    $logMsg = "SHUTTING DOWN GRACEFULLY: the session is unlocked, so a person may be at the machine. Applications get 60 seconds to close and are not force-killed."
+    Write-Log $logMsg
+    & $shutdownExe /s /t 60 /d p:4:1
+}

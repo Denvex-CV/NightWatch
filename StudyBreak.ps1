@@ -42,19 +42,150 @@ param(
     [string]$OutDir = $env:TEMP
 )
 
-$dataDir = "C:\ProgramData\NightWatch"
-if (-not (Test-Path $dataDir)) {
+# -----------------------------------------------------------------
+# WHERE THE STATE LIVES
+#
+# The state used to live in C:\ProgramData\NightWatch, a MACHINE-WIDE
+# folder that the installer had to open up to BUILTIN\Users so a
+# non-elevated run could append to the log. That grant let any local
+# account rewrite break_state.json - and a forged "Active": true with a
+# far-future expiry switches the sentinel off for good.
+#
+# The state now lives in the signed-in user's own profile, where the
+# ACL already grants write access to that user, SYSTEM and the
+# administrators - and to nobody else. The legacy folder is still read
+# once, so a break that is already running survives the move.
+# -----------------------------------------------------------------
+$legacyDataDir = "C:\ProgramData\NightWatch"
+
+function Get-NightWatchDataDir {
+    $local = $null
+    try { $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData) } catch {}
+    if (-not $local) { $local = $env:LOCALAPPDATA }
+    if (-not $local -and $env:USERPROFILE) { $local = Join-Path $env:USERPROFILE "AppData\Local" }
+    if (-not $local) { $local = $env:TEMP }
+    return (Join-Path $local "NightWatch")
+}
+
+$dataDir = Get-NightWatchDataDir
+if (-not (Test-Path -LiteralPath $dataDir)) {
     try { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null } catch {}
 }
 $stateFile = Join-Path $dataDir "break_state.json"
 
 # Boot-session fingerprint: uptime in ms. Resets on restart/shutdown,
 # keeps growing across sleep/hibernate.
-$bootUptimeMs = [long][Environment]::TickCount
+#
+# The real value is taken from NW.Uptime just after the UI library is
+# loaded, so it comes from the same GetTickCount64 call the sentinel
+# uses. Environment.TickCount is a signed 32-bit int that wraps every
+# 24.8 days, and the wrapped value stays negative when cast to [long] -
+# which makes every "is this break still from the current boot session?"
+# comparison fail the wrong way.
+$bootUptimeMs = 0
+
+# -----------------------------------------------------------------
+# ATOMIC STATE WRITES
+#
+# Set-Content truncates the file and then writes it, so a crash
+# between the two steps leaves a half-written JSON file. The break
+# state is then unreadable, the break is thrown away, and the machine
+# shuts down a user who is sitting on a break. Writing to a temporary
+# name in the same folder and moving it over the target means the file
+# is either the old one or the new one, never half of either.
+# -----------------------------------------------------------------
+function Write-JsonAtomic {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)]$Object
+    )
+    # Refuse to write through a reparse point. A symlink planted in a
+    # writable folder would otherwise turn this write into an
+    # arbitrary-file overwrite, because Set-Content and WriteAllText
+    # both follow the link.
+    try {
+        $fi = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to write through a reparse point: $Path"
+        }
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        # No file yet - that is the normal case, not a problem.
+    }
+
+    $json = $Object | ConvertTo-Json
+    # A UNIQUE temp name. The dialog and the elevated sentinel both write
+    # the same state file, and a fixed name means one can move the
+    # other's half-written content into place.
+    $tmp = "$Path.$PID.$([guid]::NewGuid().ToString('N')).tmp"
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($tmp, $json, $utf8)
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            [System.IO.File]::Replace($tmp, $Path, $null)
+        } else {
+            [System.IO.File]::Move($tmp, $Path)
+        }
+    } catch {
+        try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop } catch {}
+        [System.IO.File]::Move($tmp, $Path)
+    }
+}
 
 Add-Type -AssemblyName System.Windows.Forms | Out-Null
 Add-Type -AssemblyName System.Drawing | Out-Null
 [System.Windows.Forms.Application]::EnableVisualStyles()
+
+# -----------------------------------------------------------------
+# INTEGRITY CHECK
+#
+# When NightWatch is installed, the runtime lives in a folder only
+# administrators can write, and the installer records a SHA-256 of
+# every file in install-manifest.json. This script verifies its own
+# hash before it opens any dialog, so a tampered copy of the launcher
+# is refused instead of being trusted with the break state.
+#
+# Running straight out of the extracted zip has no manifest and the
+# check is skipped - that is portable mode, not an installed copy.
+# -----------------------------------------------------------------
+function Test-SelfIntegrity {
+    $manifestPath = Join-Path $PSScriptRoot "install-manifest.json"
+    if (-not (Test-Path -LiteralPath $manifestPath)) { return $true }
+    try {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    $expected = $null
+    $prop = $manifest.PSObject.Properties['StudyBreak.ps1']
+    if ($null -ne $prop) { $expected = $prop.Value }
+    if (-not $expected) { return $false }
+    $actual = $null
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $stream = [System.IO.File]::OpenRead($PSCommandPath)
+            try {
+                $actual = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+            } finally { $stream.Dispose() }
+        } finally { $sha.Dispose() }
+    } catch {
+        return $false
+    }
+    return ($actual -eq ([string]$expected).ToLowerInvariant())
+}
+
+if (-not (Test-SelfIntegrity)) {
+    # Fail SAFE, not open: this launcher never writes a break state it
+    # cannot vouch for.
+    try {
+        [void][System.Windows.Forms.MessageBox]::Show(
+            "NightWatch failed its integrity check and will not run.`n`nThe file $($PSCommandPath) does not match the copy the installer recorded.`n`nRe-run the installer to restore a verified copy.",
+            "NightWatch - integrity check failed",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error)
+    } catch {}
+    exit 3
+}
 
 # ==================================================================
 # Load the compiled UI library.
@@ -65,43 +196,136 @@ Add-Type -AssemblyName System.Drawing | Out-Null
 # assembly is cached under %LOCALAPPDATA%\NightWatch and keyed by a hash
 # of the source, so the first run compiles and every later run just loads
 # a DLL. Editing NWCore.cs changes the hash and rebuilds it.
+#
+# The cache is keyed by the CONTENT of NWCore.cs, not by its size and
+# timestamp. The old key was (Length, LastWriteTimeUtc.Ticks -band
+# 0xFFFFFFFF) - and the low 32 bits of a 64-bit tick count repeat every
+# 429 seconds, about seven minutes. Two edits of the same file length
+# inside that window produced the SAME key, so the dialog silently ran
+# the older build.
+#
+# The cached DLL is also authenticated before it is loaded. It lives in
+# the user's own profile, and anything running as that user can write
+# there; loading an unauthenticated file from there means anything that
+# gets code onto the machine runs inside the break dialog. The DLL is
+# therefore signed with a key held in the protected install folder, and
+# the load happens from the verified bytes rather than from the file, so
+# nothing can be swapped in between the check and the load.
 # ==================================================================
+function Get-NightWatchBuildSecret {
+    # The signing key lives in the protected install folder when
+    # NightWatch is installed, so a process that can write the user's
+    # cache directory still cannot forge a cache entry.
+    $protected = Join-Path $PSScriptRoot "build.key"
+    if (Test-Path -LiteralPath $protected) {
+        try {
+            $v = (Get-Content -LiteralPath $protected -Raw -ErrorAction Stop).Trim()
+            if ($v) { return $v }
+        } catch {}
+    }
+    # Portable mode (running straight out of the extracted zip): a
+    # per-user key. This still stops other local accounts from poisoning
+    # the cache. It cannot stop a process already running as this user -
+    # nothing stored in the user's own profile can.
+    $userKey = Join-Path $dataDir "build.key"
+    try {
+        if (Test-Path -LiteralPath $userKey) {
+            $v = (Get-Content -LiteralPath $userKey -Raw -ErrorAction Stop).Trim()
+            if ($v) { return $v }
+        }
+        $bytes = New-Object byte[] 32
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $hex = ([BitConverter]::ToString($bytes)).Replace('-', '')
+        [System.IO.File]::WriteAllText($userKey, $hex)
+        return $hex
+    } catch {
+        return "nightwatch-portable-fallback-key"
+    }
+}
+
+function Get-Sha256Hex {
+    param([byte[]]$Bytes)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+function Get-HmacHex {
+    param([string]$Secret, [byte[]]$Bytes)
+    $key = [System.Text.Encoding]::UTF8.GetBytes($Secret)
+    $h = New-Object System.Security.Cryptography.HMACSHA256 (,$key)
+    try { return ([BitConverter]::ToString($h.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }
+    finally { $h.Dispose() }
+}
+
 if (-not ('NW.Theme' -as [type])) {
     $coreFile = Join-Path $PSScriptRoot "NWCore.cs"
-    if (-not (Test-Path $coreFile)) {
+    if (-not (Test-Path -LiteralPath $coreFile)) {
         throw "NWCore.cs not found next to this script. NightWatch cannot start without it."
     }
 
     $localApp = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE "AppData\Local" } else { $env:TEMP }
     $coreDir = Join-Path $localApp "NightWatch"
-    if (-not (Test-Path $coreDir)) {
+    if (-not (Test-Path -LiteralPath $coreDir)) {
         try { New-Item -ItemType Directory -Path $coreDir -Force | Out-Null } catch {}
     }
 
-    # Fast metadata cache: Length + LastWriteTimeUtc skips reading 70KB source & hashing SHA-256
-    $coreItem = [System.IO.FileInfo]::new($coreFile)
-    $coreKey = "{0:X8}_{1:X8}" -f $coreItem.Length, ($coreItem.LastWriteTimeUtc.Ticks -band 0xFFFFFFFF)
+    $buildSecret = Get-NightWatchBuildSecret
+
+    # Content hash of the source. Reading and hashing 79 KB costs well
+    # under a millisecond - it used to be skipped in favour of a metadata
+    # key that was both wrong and forgeable.
+    $coreBytes = [System.IO.File]::ReadAllBytes($coreFile)
+    $sourceHash = Get-Sha256Hex $coreBytes
+    $coreKey = $sourceHash.Substring(0, 32)
     $coreDll = Join-Path $coreDir "NW.Core.$coreKey.dll"
+    $coreSig = Join-Path $coreDir "NW.Core.$coreKey.sig"
 
     $loaded = $false
-    if (Test-Path $coreDll) {
+    if ((Test-Path -LiteralPath $coreDll) -and (Test-Path -LiteralPath $coreSig)) {
+        $verified = $null
         try {
-            Add-Type -Path $coreDll
-            $loaded = $true
+            $expected = (Get-Content -LiteralPath $coreSig -Raw -ErrorAction Stop).Trim()
+            $verified = [System.IO.File]::ReadAllBytes($coreDll)
+            $ok = ((Get-HmacHex $buildSecret $verified) -eq $expected)
         } catch {
-            # A stale or half-written cache entry: fall through and rebuild.
-            $loaded = $false
+            $ok = $false
+        }
+        if ($ok) {
+            try {
+                # Load the bytes that were just verified, not the file, so
+                # nothing can be swapped in between the check and the load.
+                [void][System.Reflection.Assembly]::Load($verified)
+                $loaded = $true
+            } catch {
+                $loaded = $false
+            }
+        }
+        if (-not $loaded) {
+            # Tampered, truncated or stale cache entry: drop it and rebuild.
+            try { Remove-Item -LiteralPath $coreDll -Force -ErrorAction Stop } catch {}
+            try { Remove-Item -LiteralPath $coreSig -Force -ErrorAction Stop } catch {}
         }
     }
     if (-not $loaded) {
-        $coreSource = [System.IO.File]::ReadAllText($coreFile)
+        $coreSource = [System.Text.Encoding]::UTF8.GetString($coreBytes)
+        $staging = "$coreDll.new"
         try {
+            try { Remove-Item -LiteralPath $staging -Force -ErrorAction Stop } catch {}
             Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms `
-                -OutputAssembly $coreDll -OutputType Library -TypeDefinition $coreSource
-            Add-Type -Path $coreDll
+                -OutputAssembly $staging -OutputType Library -TypeDefinition $coreSource
+            $built = [System.IO.File]::ReadAllBytes($staging)
+            $sig = Get-HmacHex $buildSecret $built
+            [System.IO.File]::WriteAllBytes($coreDll, $built)
+            [System.IO.File]::WriteAllText($coreSig, $sig)
+            try { Remove-Item -LiteralPath $staging -Force -ErrorAction Stop } catch {}
+            [void][System.Reflection.Assembly]::Load($built)
+            $loaded = $true
         } catch {
             # Could not write or load the cache (read-only profile, locked
             # file): compile in memory so the UI still works.
+            try { Remove-Item -LiteralPath $staging -Force -ErrorAction Stop } catch {}
             Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms -TypeDefinition $coreSource
         }
     }
@@ -110,21 +334,25 @@ if (-not ('NW.Theme' -as [type])) {
     # at a time. Drop the ones this run did not need. The DLL that is loaded
     # right now is locked by Windows, so its own delete fails and is ignored.
     try {
-        Get-ChildItem $coreDir -Filter "NW.Core.*.dll" -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -ne (Split-Path $coreDll -Leaf) } |
+        Get-ChildItem $coreDir -Filter "NW.Core.*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne (Split-Path $coreDll -Leaf) -and $_.Name -ne (Split-Path $coreSig -Leaf) } |
             ForEach-Object { try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch {} }
     } catch {}
 }
 
 [NW.Theme]::DetectReducedMotion()
 
+# The boot-session fingerprint, taken from the same GetTickCount64 call
+# the sentinel uses so the two always agree on it.
+$bootUptimeMs = [NW.Uptime]::Ms
+
 # ==================================================================
 # Brand assets
 #
 # The real NightWatch icon lives in assets/. The header shows the
-# crescent-and-pause mark cropped out of it - the same crop
-# generate_icon.py puts into the small frames of icon.ico, so the
-# dialog and the Desktop shortcut show the same artwork.
+# crescent-and-pause mark cropped out of it - the same mark that is in
+# the small frames of icon.ico, so the dialog and the Desktop shortcut
+# show the same artwork.
 #
 # The finished tile is cached next to the compiled library: decoding
 # an 818x818 PNG and rounding its corners on every launch costs far
@@ -143,14 +371,29 @@ function Get-BrandImage {
             try { New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null } catch {}
         }
 
-        # Fast metadata cache: Length + LastWriteTimeUtc skips reading 716KB & hashing SHA-256
-        $iconItem = [System.IO.FileInfo]::new($iconPath)
-        $iconKey = "{0:X8}_{1:X8}" -f $iconItem.Length, ($iconItem.LastWriteTimeUtc.Ticks -band 0xFFFFFFFF)
+        # Content hash of the icon, for the same reason the compiled
+        # library is keyed by content: the old key used the low 32 bits
+        # of the file timestamp, which repeats every 429 seconds, so an
+        # edit inside that window kept serving the old tile.
+        $iconBytes = [System.IO.File]::ReadAllBytes($iconPath)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $iconHash = ([BitConverter]::ToString($sha.ComputeHash($iconBytes))).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        $iconKey = $iconHash.Substring(0, 32)
 
         # v3 is part of the name on purpose: the key covers the SOURCE image
         # only, so without a version tag a changed crop would keep serving
         # the stale tile from the cache.
         $cached = Join-Path $cacheDir ("brand.v3.$iconKey.png")
+
+        # Prune the tiles from earlier revisions. Each change to icon.png
+        # produces a new ~43 KB tile, and without this they accumulate in
+        # the user's profile forever - the live cache had five of them.
+        try {
+            Get-ChildItem $cacheDir -Filter "brand.*.png" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -ne (Split-Path $cached -Leaf) } |
+                ForEach-Object { try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch {} }
+        } catch {}
         if (Test-Path $cached) {
             try { return New-Object System.Drawing.Bitmap($cached) } catch {}
         }
@@ -383,35 +626,77 @@ if ($Capture) {
 
 # ==================================================================
 # State read (SAME validity rules as the detector)
+#
+# Every field is checked for its TYPE as well as its value. PowerShell
+# casts any non-empty string to $true, so "Active": "false" would be
+# read as an ACTIVE break - and the dialog would then show "break
+# running" while the sentinel, which reads the same file with the
+# opposite rule, kept counting. The two readers have to agree, so both
+# use the same strict rules.
 # ==================================================================
 $isActive = $false
 $expiresAt = $null
 $durationMinutes = 0
 
-if (Test-Path $stateFile) {
+$stateCandidates = @()
+if (Test-Path -LiteralPath $stateFile) {
+    $stateCandidates += $stateFile
+} elseif (Test-Path -LiteralPath (Join-Path $legacyDataDir "break_state.json")) {
+    $stateCandidates += (Join-Path $legacyDataDir "break_state.json")
+}
+
+foreach ($cand in $stateCandidates) {
+    $raw = $null
     try {
-        $json = Get-Content $stateFile -Raw | ConvertFrom-Json
-        $isActive = [bool]$json.Active
-        if ($isActive) {
-            $valid = $true
-            if ($null -eq $json.BootUptimeMs -or [long]$json.BootUptimeMs -gt $bootUptimeMs) {
-                $valid = $false
-            }
-            if ($valid -and $json.ExpiresAt) {
-                try {
-                    if ((Get-Date) -gt ([DateTime]$json.ExpiresAt)) { $valid = $false }
-                } catch { $valid = $false }
-            } elseif ($valid) {
-                # Missing ExpiresAt: invalid for safety
-                $valid = $false
-            }
-            $isActive = $valid
-            if ($isActive) {
-                if ($json.DurationMinutes) { $durationMinutes = [int]$json.DurationMinutes }
-                if ($json.ExpiresAt) { try { $expiresAt = [DateTime]$json.ExpiresAt } catch {} }
-            }
+        $raw = Get-Content -LiteralPath $cand -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch { $raw = $null }
+    if ($null -eq $raw) { continue }
+
+    $activeProp = $raw.PSObject.Properties['Active']
+    if ($null -eq $activeProp -or $activeProp.Value -isnot [bool]) { continue }
+    if (-not [bool]$activeProp.Value) { continue }
+
+    $upProp = $raw.PSObject.Properties['BootUptimeMs']
+    if ($null -eq $upProp -or $upProp.Value -is [bool] -or $upProp.Value -is [string]) { continue }
+    $storedUptime = [long]0
+    if (-not [long]::TryParse([string]$upProp.Value, [ref]$storedUptime)) { continue }
+    if ($storedUptime -gt $bootUptimeMs) { continue }
+
+    $expProp = $raw.PSObject.Properties['ExpiresAt']
+    if ($null -eq $expProp) { continue }
+    # ConvertFrom-Json turns an ISO-8601 string into a DateTime, so a
+    # date arrives as a DateTime or as a string - never as a number or
+    # a boolean.
+    $exp = [datetime]::MinValue
+    if ($expProp.Value -is [datetime]) {
+        $exp = [datetime]$expProp.Value
+    } elseif ($expProp.Value -is [string]) {
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $ok = [datetime]::TryParseExact($expProp.Value, "o", $inv, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$exp)
+        if (-not $ok) {
+            $ok = [datetime]::TryParse($expProp.Value, $inv, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$exp)
         }
-    } catch {}
+        if (-not $ok) { continue }
+    } else {
+        continue
+    }
+    if ((Get-Date) -gt $exp) { continue }
+    # A break may not claim more than 24 hours of remaining validity.
+    # The dialog never offers more than 1440 minutes, so a state that
+    # does is not one of ours - it is the shape a forged "switch the
+    # sentinel off for good" file takes.
+    if (($exp - (Get-Date)) -gt [TimeSpan]::FromHours(24)) { continue }
+
+    $isActive = $true
+    $expiresAt = $exp
+    $durProp = $raw.PSObject.Properties['DurationMinutes']
+    if ($null -ne $durProp -and $durProp.Value -isnot [bool] -and $durProp.Value -isnot [string]) {
+        $d = 0
+        if ([int]::TryParse([string]$durProp.Value, [ref]$d) -and $d -gt 0 -and $d -le 1440) {
+            $durationMinutes = $d
+        }
+    }
+    break
 }
 
 function Save-Inactive {
@@ -419,9 +704,9 @@ function Save-Inactive {
         Active = $false
         Timestamp = (Get-Date).ToString("o")
         Mode = "Working"
-    } | ConvertTo-Json
+    }
     try {
-        Set-Content -Path $stateFile -Value $state -Force
+        Write-JsonAtomic -Path $stateFile -Object $state
     } catch {
         Write-Warning "Could not save inactive state to $stateFile : $_"
     }
@@ -476,9 +761,9 @@ $state = @{
     DurationMinutes = $minutes
     ExpiresAt = $expiresAt.ToString("o")
     BootUptimeMs = $bootUptimeMs
-} | ConvertTo-Json
+}
 try {
-    Set-Content -Path $stateFile -Value $state -Force
+    Write-JsonAtomic -Path $stateFile -Object $state
 } catch {
     Write-Warning "Could not save break state to $stateFile : $_"
 }

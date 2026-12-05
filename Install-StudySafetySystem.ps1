@@ -1,11 +1,32 @@
-﻿<#
+<#
 .SYNOPSIS
-    Automated One-Click Installer for NightWatch (v2.0)
+    Automated One-Click Installer for NightWatch (v4.1)
 .DESCRIPTION
-    1. Enables Windows Hibernation (powercfg /hibernate on).
-    2. Creates 'Study Break' Desktop shortcut with custom 3D icon and Ctrl+Alt+B hotkey.
-    3. Registers NightWatch Administrative Sentinel task with true Win32 idle monitoring.
+    1. Installs the runtime into a folder only administrators can write.
+       The sentinel runs ELEVATED from the Task Scheduler, so the code it
+       executes must not live somewhere a standard user can edit - or the
+       scheduler becomes a privilege-escalation gadget for anything that
+       can write to the install folder.
+    2. Records a SHA-256 of every installed file, so a tampered copy of
+       the sentinel is detected at run time instead of being trusted to
+       decide whether the machine powers off.
+    3. Locks down the legacy machine-wide state folder. It used to be
+       granted to BUILTIN\Users with FULL CONTROL, which let any local
+       account rewrite the break state and switch the safety feature off.
+    4. Enables Windows Hibernation (powercfg /hibernate on).
+    5. Creates the 'Study Break' Desktop shortcut with the custom icon and
+       the Ctrl+Alt+B hotkey.
+    6. Registers the NightWatch sentinel task, with every path escaped
+       before it goes into the task XML.
+.PARAMETER InstallDir
+    Where the runtime is installed. Defaults to the 64-bit Program Files.
+    Use this to install somewhere else on a machine where Program Files is
+    not writable.
 #>
+[CmdletBinding()]
+param(
+    [string]$InstallDir
+)
 
 # Check for Administrator privileges
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -23,37 +44,208 @@ if (-not $scriptDir) {
     exit 1
 }
 
-$breakScriptPath = Join-Path $scriptDir "StudyBreak.ps1"
-$idleScriptPath = Join-Path $scriptDir "IdleMistakeDetector.ps1"
-
 Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "       Installing NightWatch v2.0 Sentinel            " -ForegroundColor Cyan
+Write-Host "        Installing NightWatch v4.1 Sentinel            " -ForegroundColor Cyan
 Write-Host "======================================================" -ForegroundColor Cyan
 
-# 1. Ensure Global Data Directory Exists
-$dataDir = "C:\ProgramData\NightWatch"
-if (-not (Test-Path $dataDir)) {
-    New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
-}
+# ==================================================================
+# HELPERS
+# ==================================================================
 
-# 1b. Let non-admin processes append to the sentinel's own files.
-# The default ProgramData ACL lets anyone CREATE files in the directory, but
-# APPENDING to an existing file needs file-level write, which BUILTIN\Users
-# does not get by default - so a non-admin run failed silently on the log.
+# XML-escapes a value before it goes into the task XML.
 #
-# NOTE: inheritance is left ENABLED on purpose. Using /inheritance:r here
-# strips the inherited SYSTEM / Administrators / CREATOR OWNER entries from the
-# folder and every file inside it, which leaves files with an empty ACL and
-# makes them unreadable. A plain /grant with (OI)(CI) adds our ACE and lets it
-# inherit into files that already exist as well as ones created later.
-try {
-    icacls $dataDir /grant "BUILTIN\Users:(OI)(CI)F" /T /C | Out-Null
-} catch {
-    Write-Warning " -> Could not relax ACL on $dataDir : $_"
+# The task XML used to interpolate the install path raw. A Windows path
+# may legally contain "&", and an unescaped "&" in XML is a parse error
+# - so installing into a folder with an ampersand silently produced a
+# task that could not be registered, and the installer only printed a
+# warning. Escaping closes that and removes the injection surface.
+function ConvertTo-XmlText {
+    param([string]$Value)
+    if ($null -eq $Value) { return "" }
+    return [System.Security.SecurityElement]::Escape($Value)
 }
 
-# 2. Enable Hibernation
-Write-Host "`n[1/4] Verifying Windows Hibernation..." -ForegroundColor Yellow
+function Write-Step {
+    param([string]$Text)
+    Write-Host "`n[$Text]" -ForegroundColor Yellow
+}
+
+# ==================================================================
+# 1. INSTALL THE RUNTIME INTO A PROTECTED FOLDER
+#
+# The sentinel is registered with RunLevel=HighestAvailable, so for an
+# administrator account it runs ELEVATED. If the script it executes
+# sits in a folder the user can write - and for most people the install
+# folder is somewhere under their profile or their downloads - then
+# anything running as that user can edit the script and have it run
+# elevated on the next scheduler tick. That is a local privilege
+# escalation, not a hypothetical one.
+#
+# So the runtime is COPIED to a folder only administrators and SYSTEM
+# can write, and the task points at that copy.
+# ==================================================================
+Write-Step "1/5 Installing the runtime into a protected folder..."
+
+if ($InstallDir) {
+    $runtimeDir = $InstallDir
+} else {
+    # ProgramFiles, not env:ProgramFiles - a 32-bit PowerShell on
+    # 64-bit Windows reports "C:\Program Files (x86)", and the runtime
+    # would land in the wrong tree.
+    $programFiles = $env:ProgramFiles
+    if (-not [Environment]::Is64BitProcess -and $env:ProgramW6432) {
+        $programFiles = $env:ProgramW6432
+    }
+    if (-not $programFiles) { $programFiles = "C:\Program Files" }
+    $runtimeDir = Join-Path $programFiles "NightWatch"
+}
+
+try {
+    if (-not (Test-Path -LiteralPath $runtimeDir)) {
+        New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
+    }
+} catch {
+    Write-Warning " -> Could not create $runtimeDir : $_"
+    Write-Warning " -> Falling back to the ProgramData location."
+    $runtimeDir = "C:\ProgramData\NightWatch\app"
+    if (-not (Test-Path -LiteralPath $runtimeDir)) {
+        New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
+    }
+}
+
+# The files that make up the runtime. Anything missing is reported and
+# skipped - a missing optional file must not abort the install.
+$runtimeFiles = @(
+    "IdleMistakeDetector.ps1",
+    "StudyBreak.ps1",
+    "StudyBreak.exe",
+    "StudyBreak.vbs",
+    "StudyBreak.bat",
+    "SilentRunner.vbs",
+    "NWCore.cs",
+    "Uninstall-StudySafetySystem.ps1"
+)
+$runtimeDirs = @("assets")
+
+$installed = @()
+foreach ($f in $runtimeFiles) {
+    $src = Join-Path $scriptDir $f
+    if (-not (Test-Path -LiteralPath $src)) {
+        Write-Warning " -> Missing from the source folder, skipped: $f"
+        continue
+    }
+    try {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $runtimeDir $f) -Force
+        $installed += $f
+    } catch {
+        Write-Warning " -> Could not copy $f : $_"
+    }
+}
+foreach ($d in $runtimeDirs) {
+    $src = Join-Path $scriptDir $d
+    if (-not (Test-Path -LiteralPath $src)) { continue }
+    try {
+        $dest = Join-Path $runtimeDir $d
+        if (-not (Test-Path -LiteralPath $dest)) {
+            New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        }
+        Copy-Item -Path (Join-Path $src "*") -Destination $dest -Force
+    } catch {
+        Write-Warning " -> Could not copy the $d folder : $_"
+    }
+}
+
+if ($installed.Count -eq 0) {
+    Write-Error "Nothing could be installed. The runtime files were not found next to this script."
+    exit 1
+}
+
+# Lock the folder down: SYSTEM and Administrators full control, everyone
+# else read and execute only. Inheritance is replaced rather than added
+# to, so a folder that was already opened up by an earlier install does
+# not keep its wide grant.
+try {
+    & icacls.exe $runtimeDir /inheritance:r /T /C | Out-Null
+    & icacls.exe $runtimeDir /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "BUILTIN\Users:(OI)(CI)RX" /T /C | Out-Null
+    Write-Host " -> Runtime folder locked to administrators: $runtimeDir" -ForegroundColor Green
+} catch {
+    Write-Warning " -> Could not set the ACL on $runtimeDir : $_"
+}
+
+# -----------------------------------------------------------------
+# The build key and the integrity manifest.
+#
+# The build key signs the compiled UI library cached in the user's
+# profile. It lives in this protected folder, so a process that can
+# write the cache still cannot forge a cache entry.
+#
+# The manifest records the SHA-256 of every installed file. The sentinel
+# and the launcher check their own hash against it before they run, and
+# refuse to act on a file that does not match.
+# -----------------------------------------------------------------
+try {
+    $keyBytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($keyBytes) } finally { $rng.Dispose() }
+    $buildKey = ([BitConverter]::ToString($keyBytes)).Replace('-', '')
+    [System.IO.File]::WriteAllText((Join-Path $runtimeDir "build.key"), $buildKey)
+} catch {
+    Write-Warning " -> Could not write the build key : $_"
+}
+
+$manifest = @{}
+try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        Get-ChildItem -LiteralPath $runtimeDir -Recurse -File | ForEach-Object {
+            $rel = $_.FullName.Substring($runtimeDir.Length).TrimStart('\').Replace('\', '/')
+            $stream = [System.IO.File]::OpenRead($_.FullName)
+            try {
+                $hash = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+            } finally { $stream.Dispose() }
+            $manifest[$rel] = $hash
+        }
+    } finally { $sha.Dispose() }
+    $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runtimeDir "install-manifest.json") -Encoding UTF8
+    Write-Host " -> Recorded SHA-256 for $($manifest.Count) installed file(s)." -ForegroundColor Green
+} catch {
+    Write-Warning " -> Could not write the integrity manifest : $_"
+}
+
+# ==================================================================
+# 2. LOCK DOWN THE LEGACY STATE FOLDER
+#
+# The state now lives in the signed-in user's own profile, so this
+# folder is only read - to pick up a break that was already running
+# when the product was upgraded.
+#
+# It used to be granted to BUILTIN\Users with FULL CONTROL, which meant
+# any local account could rewrite break_state.json. A forged state with
+# "Active": true and an expiry far in the future switches the sentinel
+# off for good, and a forged log rewrites the audit trail. That grant is
+# removed here, on machines that were installed before the fix.
+# ==================================================================
+Write-Step "2/5 Locking down the legacy shared state folder..."
+
+$legacyDataDir = "C:\ProgramData\NightWatch"
+if (Test-Path -LiteralPath $legacyDataDir) {
+    try {
+        # Drop the explicit world-writable grant on the folder AND on
+        # every file inside it, then leave read-only access behind.
+        & icacls.exe $legacyDataDir /remove:g "BUILTIN\Users" /T /C | Out-Null
+        & icacls.exe $legacyDataDir /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "BUILTIN\Users:(OI)(CI)RX" /T /C | Out-Null
+        Write-Host " -> Legacy folder is now read-only for standard accounts: $legacyDataDir" -ForegroundColor Green
+    } catch {
+        Write-Warning " -> Could not set the ACL on $legacyDataDir : $_"
+    }
+} else {
+    Write-Host " -> No legacy folder present, nothing to lock down." -ForegroundColor DarkGray
+}
+
+# ==================================================================
+# 3. Enable Hibernation
+# ==================================================================
+Write-Step "3/5 Verifying Windows Hibernation..."
 try {
     powercfg /hibernate on
     Write-Host " -> Hibernation is enabled successfully." -ForegroundColor Green
@@ -61,20 +253,32 @@ try {
     Write-Warning " -> Failed to set powercfg /hibernate on: $_"
 }
 
-# 2b. Make Windows ignore the previous session's boot status.
-# A forced shutdown can leave the boot status flagged as unsuccessful; on the
-# next boot wininit.exe then plays a short beep and offers the recovery menu.
-# "bootstatuspolicy ignoreallfailures" tells Windows to skip the status
-# check, and "recoveryenabled no" removes the recovery menu itself.
+# ==================================================================
+# 4. Suppress the boot-status beep
 #
-# Both settings are applied to EVERY "Windows Boot Loader" entry, not just
-# {default}. bcdedit rejects an identifier it does not know ("The specified
-# entry type is invalid"), and the previous version of this script only ever
-# tried {default} and reported the failure as a warning that is easy to miss
-# - so the setting was silently never applied. Every command's real output
-# is now printed, and the result is read back, so a silent failure is not
-# possible any more.
-Write-Host "`n[2/4] Suppressing the boot-status beep..." -ForegroundColor Yellow
+# A forced shutdown can leave the boot status flagged as unsuccessful; on
+# the next boot wininit.exe then plays a short beep and offers the recovery
+# menu. "bootstatuspolicy ignoreallfailures" tells Windows to skip the
+# status check, and that single setting covers BOTH the beep and the
+# automatic recovery prompt.
+#
+# NOTE: earlier versions ALSO set "recoveryenabled no", which removed the
+# recovery menu itself from every boot entry. That is not needed for the
+# beep, and it took away the user's escape hatch: NightWatch shuts the
+# machine down uncleanly by design, so a boot that goes wrong afterwards
+# needs the recovery options to still be there. The recovery menu is
+# therefore left in place; only the automatic offer after a forced
+# shutdown is suppressed.
+#
+# The setting is applied to EVERY "Windows Boot Loader" entry, not just
+# {default}. bcdedit rejects an identifier it does not know ("The
+# specified entry type is invalid"), and the previous version of this
+# script only ever tried {default} and reported the failure as a warning
+# that is easy to miss - so the setting was silently never applied. Every
+# command's real output is now printed, and the result is read back, so a
+# silent failure is not possible any more.
+# ==================================================================
+Write-Step "4/5 Suppressing the boot-status beep..."
 $bcdTargets = @("{current}", "{default}")
 try {
     $enumOut = cmd /c "bcdedit /enum all" 2>&1 | Out-String
@@ -90,22 +294,26 @@ $bcdTargets = @($bcdTargets | Select-Object -Unique)
 $bcdApplied = 0
 $bcdProblems = @()
 foreach ($bcdTarget in $bcdTargets) {
-    foreach ($bcdSetting in @(@("bootstatuspolicy", "ignoreallfailures"), @("recoveryenabled", "no"))) {
-        $bcdOut = cmd /c "bcdedit /set $bcdTarget $($bcdSetting[0]) $($bcdSetting[1])" 2>&1 | Out-String
-        $bcdOut = ($bcdOut -replace "`r?`n", " ").Trim()
-        if ($LASTEXITCODE -eq 0) {
-            $bcdApplied++
-        } else {
-            $bcdProblems += "$bcdTarget $($bcdSetting[0]) -> $bcdOut"
-        }
+    $bcdOut = cmd /c "bcdedit /set $bcdTarget bootstatuspolicy ignoreallfailures" 2>&1 | Out-String
+    $bcdOut = ($bcdOut -replace "`r?`n", " ").Trim()
+    if ($LASTEXITCODE -eq 0) {
+        $bcdApplied++
+    } else {
+        $bcdProblems += "$bcdTarget bootstatuspolicy -> $bcdOut"
     }
 }
 
 if ($bcdApplied -gt 0) {
-    Write-Host " -> Applied $bcdApplied boot-status setting(s). No boot beep or recovery menu after a forced shutdown." -ForegroundColor Green
+    Write-Host " -> Applied $bcdApplied boot-status setting(s). No boot beep or recovery prompt after a forced shutdown." -ForegroundColor Green
 }
 if ($bcdProblems.Count -gt 0) {
     foreach ($p in $bcdProblems) { Write-Warning " -> $p" }
+}
+
+# Clean up the old "recoveryenabled no" from installs that set it, so the
+# recovery menu comes back.
+foreach ($bcdTarget in $bcdTargets) {
+    $null = cmd /c "bcdedit /deletevalue $bcdTarget recoveryenabled" 2>&1
 }
 
 # Read the setting back so the user sees the real state, not our own claim.
@@ -116,10 +324,17 @@ try {
     }
 } catch {}
 
-# 3. Create Desktop Shortcut
-Write-Host "`n[3/4] Creating 'Study Break' Desktop Shortcut with 3D Icon..." -ForegroundColor Yellow
+# ==================================================================
+# 5. Shortcut and scheduled task
+# ==================================================================
+Write-Step "5/5 Registering the shortcut and the sentinel task..."
+
+$breakScriptPath = Join-Path $runtimeDir "StudyBreak.ps1"
+$idleScriptPath = Join-Path $runtimeDir "IdleMistakeDetector.ps1"
+
+# 5a. Desktop shortcut, pointing at the protected copy.
 $desktopPath = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Desktop)
-if (-not (Test-Path $desktopPath)) {
+if (-not (Test-Path -LiteralPath $desktopPath)) {
     $desktopPath = Join-Path $env:USERPROFILE "Desktop"
 }
 $shortcutPath = Join-Path $desktopPath "Study Break.lnk"
@@ -127,21 +342,21 @@ $shortcutPath = Join-Path $desktopPath "Study Break.lnk"
 try {
     $wshShell = New-Object -ComObject WScript.Shell
     $shortcut = $wshShell.CreateShortcut($shortcutPath)
-    $exePath = Join-Path $scriptDir "StudyBreak.exe"
-    $vbsPath = Join-Path $scriptDir "StudyBreak.vbs"
-    if (Test-Path $exePath) {
+    $exePath = Join-Path $runtimeDir "StudyBreak.exe"
+    $vbsPath = Join-Path $runtimeDir "StudyBreak.vbs"
+    if (Test-Path -LiteralPath $exePath) {
         $shortcut.TargetPath = $exePath
         $shortcut.Arguments = ""
-    } elseif (Test-Path $vbsPath) {
-        $shortcut.TargetPath = "wscript.exe"
+    } elseif (Test-Path -LiteralPath $vbsPath) {
+        $shortcut.TargetPath = Join-Path $env:SystemRoot "System32\wscript.exe"
         $shortcut.Arguments = "`"$vbsPath`""
     } else {
-        $shortcut.TargetPath = "powershell.exe"
+        $shortcut.TargetPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
         $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$breakScriptPath`""
     }
-    $shortcut.WorkingDirectory = $scriptDir
-    $customIconPath = Join-Path $scriptDir "assets\icon.ico"
-    if (Test-Path $customIconPath) {
+    $shortcut.WorkingDirectory = $runtimeDir
+    $customIconPath = Join-Path $runtimeDir "assets\icon.ico"
+    if (Test-Path -LiteralPath $customIconPath) {
         $shortcut.IconLocation = "$customIconPath,0"
     } else {
         $shortcut.IconLocation = "shell32.dll,27"
@@ -155,9 +370,7 @@ try {
     Write-Warning " -> Failed to create shortcut: $_"
 }
 
-# 4. Register NightWatch Sentinel in Task Scheduler
-Write-Host "`n[4/4] Registering NightWatch Administrative Sentinel (1-min Win32 precision check)..." -ForegroundColor Yellow
-
+# 5b. The scheduled task.
 $taskName = "NightWatchSentinel"
 
 # Task names this product has used before. They must all be removed on
@@ -166,14 +379,22 @@ $taskName = "NightWatchSentinel"
 # does nothing except pop a "Can not find script file" dialog forever.
 $legacyTaskNames = @("IdleMistakeDetector", "SleepSafeSentinel")
 
-$silentRunnerPath = Join-Path $scriptDir "SilentRunner.vbs"
+$silentRunnerPath = Join-Path $runtimeDir "SilentRunner.vbs"
+$wscriptPath = Join-Path $env:SystemRoot "System32\wscript.exe"
+
+# Every value that comes from the filesystem is escaped before it goes
+# into the XML. A path may legally contain "&", and an unescaped "&"
+# is a parse error - which used to make the task silently fail to
+# register for anyone whose install path had one.
+$xmlSilentRunner = ConvertTo-XmlText $silentRunnerPath
+$xmlWscript = ConvertTo-XmlText $wscriptPath
 
 $taskXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>NightWatch Sentinel v2.1: Accurately checks physical 30-minute keyboard/mouse idle time via Win32 API, respects intentional study breaks, and provides audible warning beeps before shutdown with 100% silent execution.</Description>
-    <Author>OFFICIAL-ZXKTS</Author>
+    <Description>NightWatch Sentinel v4.1: Checks physical 30-minute keyboard/mouse idle time via Win32 API, respects intentional study breaks, and provides an audible warning before shutdown. Runs from a folder only administrators can write.</Description>
+    <Author>NightWatch</Author>
   </RegistrationInfo>
   <Triggers>
     <TimeTrigger>
@@ -210,11 +431,15 @@ $taskXml = @"
     <Hidden>true</Hidden>
     <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
     <Priority>7</Priority>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>wscript.exe</Command>
-      <Arguments>"$silentRunnerPath"</Arguments>
+      <Command>$xmlWscript</Command>
+      <Arguments>"$xmlSilentRunner"</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -226,22 +451,32 @@ try {
         Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue
     }
 
-    # Sweep up any other task that drives a SilentRunner.vbs which is no
+    # Sweep up any other task that drives a NightWatch runner which is no
     # longer on disk. These are leftovers from an earlier install at a
     # different folder, and every time they fire they pop a modal
     # "Can not find script file" error at the user.
+    #
+    # The sweep only touches tasks that are recognisably ours: the runner
+    # file name has to match one of ours AND the task has to carry our
+    # description. Without that, any unrelated task on the machine whose
+    # arguments happened to mention IdleMistakeDetector.ps1 would be
+    # deleted.
     try {
         $allTasks = Get-ScheduledTask -ErrorAction SilentlyContinue
         foreach ($t in $allTasks) {
             if ($t.TaskName -eq $taskName) { continue }
+            $desc = ""
+            try { $desc = [string]$t.Description } catch {}
+            $isOurs = ($desc -like "*NightWatch*") -or ($desc -like "*SleepSafe*")
             $args = @($t.Actions | Where-Object {
                 $_.Arguments -like "*SilentRunner.vbs*" -or
                 $_.Arguments -like "*IdleMistakeDetector.ps1*" -or
                 $_.Execute -like "*SilentRunner.vbs*"
             } | ForEach-Object { $_.Arguments })
             if ($args.Count -eq 0) { continue }
+            if (-not $isOurs) { continue }
             $runner = $args[0].Trim('"')
-            if (Test-Path $runner) { continue }   # points at a runner that still exists
+            if (Test-Path -LiteralPath $runner) { continue }   # points at a runner that still exists
             Write-Host " -> Removing stale task '$($t.TaskName)' (runner missing: $runner)" -ForegroundColor DarkGray
             Unregister-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
         }
@@ -251,39 +486,53 @@ try {
 
     # Remove and register new sentinel task
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-    Register-ScheduledTask -TaskName $taskName -Xml $taskXml -Force | Out-Null
+    Register-ScheduledTask -TaskName $taskName -Xml $taskXml -Force -ErrorAction Stop | Out-Null
     Write-Host " -> Task '$taskName' registered successfully in Task Scheduler!" -ForegroundColor Green
 
     # Prove the task points at THIS folder, so a move can never leave it stale.
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     $registered = $task.Actions.Arguments
     if (-not $task) {
-        Write-Warning " -> Task '$taskName' was not found after registration."
+        # FATAL. A safety system that is not registered is not installed,
+        # and saying otherwise is worse than saying nothing.
+        Write-Error "Task '$taskName' was not found after registration. NightWatch is NOT active."
+        exit 1
     } elseif ($registered -and $registered -notlike "*$silentRunnerPath*") {
-        Write-Warning " -> Task points at '$registered' instead of '$silentRunnerPath'."
-    } elseif ($registered) {
-        Write-Host " -> Verified: task runs '$silentRunnerPath'" -ForegroundColor Green
+        Write-Error "Task points at '$registered' instead of '$silentRunnerPath'. NightWatch is NOT active."
+        exit 1
+    } elseif (-not $registered) {
+        Write-Error "Task '$taskName' was registered but has no valid action arguments. NightWatch is NOT active."
+        exit 1
     } else {
-        Write-Warning " -> Task '$taskName' was registered but has no valid action arguments."
+        Write-Host " -> Verified: task runs '$silentRunnerPath'" -ForegroundColor Green
     }
 } catch {
-    Write-Warning " -> Failed to register scheduled task: $_"
+    # FATAL. The old code downgraded this to a warning and still printed
+    # "NightWatch Installed & Fully Active!" with exit code 0, so
+    # Reinstall.bat reported success while no sentinel was watching.
+    Write-Error "Failed to register scheduled task: $_"
+    Write-Error "NightWatch is NOT active. Nothing is watching the idle timer."
+    exit 1
 }
 
 Write-Host "`n======================================================" -ForegroundColor Cyan
-Write-Host "  NightWatch v4.0 Installed & Fully Active!           " -ForegroundColor Cyan
+Write-Host "  NightWatch v4.1 Installed & Fully Active!           " -ForegroundColor Cyan
 Write-Host "======================================================" -ForegroundColor Cyan
 Write-Host "Upgrades in this version:"
-Write-Host " 1. Precise 30-min physical idle detection (no more 10-min false shutdowns!)."
-Write-Host " 2. Boot-session aware breaks: restarts discard, sleep preserves."
-Write-Host " 3. Loud full-volume alarm + visible flash, falling back to system beep."
-Write-Host " 4. The idle clock now RESETS when you come back. Unlocking the screen and"
-Write-Host "    logging in are invisible to the Win32 idle counter, so the alarm used to"
-Write-Host "    fire seconds after you unlocked and the PC shut down in your face."
-Write-Host " 5. The warning is now actually audible. The alarm holds the system and the"
-Write-Host "    display awake, so the tone is not swallowed by a suspended audio device"
-Write-Host "    in Modern Standby (lid closed / screen timed out)."
-Write-Host " 6. Unlocking the screen during the alarm cancels the shutdown."
+Write-Host " 1. The runtime is installed in '$runtimeDir' and the task runs from"
+Write-Host "    there. Before, the elevated task ran a script from wherever the zip"
+Write-Host "    was unpacked - usually a folder the user can write, which turned the"
+Write-Host "    scheduler into a privilege-escalation gadget."
+Write-Host " 2. Every installed file has a recorded SHA-256 and the sentinel checks"
+Write-Host "    its own hash before it acts. A tampered copy is refused."
+Write-Host " 3. The break state moved to your own user profile. It used to sit in a"
+Write-Host "    machine-wide folder that was granted to EVERY local account with full"
+Write-Host "    control, so any account on the machine could switch the sentinel off."
+Write-Host " 4. The break state is validated field by field, and written atomically,"
+Write-Host "    so a crash can no longer leave a half-written file that discards your"
+Write-Host "    break and shuts the machine down."
+Write-Host " 5. The 64-bit uptime counter is used, so a machine that has been up for"
+Write-Host "    more than 24.8 days no longer throws away a running break."
 Write-Host ""
 Write-Host "Verify the alarm can be heard:" -ForegroundColor Cyan
 Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File `"$idleScriptPath`" -Test"

@@ -38,7 +38,23 @@ if ($s -lt 0 -or $e -lt 0) {
 }
 $block = $full.Substring($s, $e - $s)
 
-$uptime   = [long][Environment]::TickCount
+# The boot-session fingerprint, taken from exactly the same call the
+# sentinel uses. Environment.TickCount is a signed 32-bit int that wraps
+# every 24.8 days, and the wrapped value stays negative when cast to
+# [long] - so it cannot stand in for the 64-bit counter here.
+if (-not ([System.Management.Automation.PSTypeName]'NWTestUptime').Type) {
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+
+public class NWTestUptime {
+    [DllImport("kernel32.dll")]
+    static extern ulong GetTickCount64();
+    public static long Ms { get { return (long)GetTickCount64(); } }
+}
+'@
+}
+$uptime   = [NWTestUptime]::Ms
 $failures = 0
 $script:createdTestFiles = [System.Collections.Generic.List[string]]::new()
 
@@ -141,6 +157,16 @@ try {
     # 6. First ever run: seed only, no alarm.
     Invoke-Case -Name "first run (no state yet) -> seeds from the Win32 counter" `
         -LockedNow $false -WinIdle 42 -Stored $null -ExpectIdle 42 -ExpectReasonContains ""
+
+    # 7. A state file written by a build that used the 32-bit tick counter
+    #    carries a NEGATIVE BootUptimeMs once the machine has been up for
+    #    more than 24.8 days. A negative value is smaller than the current
+    #    uptime, so the break must NOT be mistaken for one from a previous
+    #    boot - the machine has not restarted, and the clock keeps counting.
+    Invoke-Case -Name "legacy negative uptime (32-bit tick wrap) -> not a restart" `
+        -LockedNow $false -WinIdle 2000 `
+        -Stored @{ IdleSeconds = 1800; WinIdleSeconds = 1900; Locked = $false; BootUptimeMs = -2147483648; UpdatedAt = $twoMinAgo } `
+        -ExpectIdle 1920 -ExpectReasonContains ""
 } finally {
     foreach ($f in $script:createdTestFiles) {
         if (Test-Path $f) { Remove-Item -Path $f -Force -ErrorAction SilentlyContinue }

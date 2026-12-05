@@ -23,6 +23,15 @@ foreach ($n in @("IdleMistakeDetector", "SleepSafeSentinel")) {
 }
 try {
     foreach ($t in (Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        # Only OUR tasks. The old sweep removed any task whose arguments
+        # happened to mention SilentRunner.vbs, IdleMistakeDetector.ps1,
+        # StudyBreak.vbs or StudyBreak.exe - so an unrelated backup job
+        # with a similar name was deleted along with ours.
+        $desc = ""
+        try { $desc = [string]$t.Description } catch {}
+        $isOurs = ($desc -like "*NightWatch*") -or ($desc -like "*SleepSafe*")
+        if (-not $isOurs) { continue }
+
         $hits = @($t.Actions | Where-Object {
             $_.Arguments -like "*SilentRunner.vbs*" -or
             $_.Arguments -like "*IdleMistakeDetector.ps1*" -or
@@ -85,6 +94,33 @@ foreach ($dir in $candidateDesktops) {
     if (Test-Path $marker) {
         Remove-Item $marker -Force -ErrorAction SilentlyContinue
         Write-Host "Removed legacy marker: '$marker'" -ForegroundColor Green
+    }
+}
+
+# Clean up the protected runtime folder (Program Files\NightWatch).
+# The uninstaller is copied there by the installer, so it has to remove
+# the folder it is running from. PowerShell holds the file open, so the
+# directory removal can fail on the running script - the files are
+# removed and the folder is left behind if it refuses to go.
+$runtimeDirs = @()
+$programFiles = $env:ProgramFiles
+if (-not [Environment]::Is64BitProcess -and $env:ProgramW6432) {
+    $programFiles = $env:ProgramW6432
+}
+if ($programFiles) { $runtimeDirs += (Join-Path $programFiles "NightWatch") }
+$runtimeDirs += "C:\ProgramData\NightWatch\app"
+
+foreach ($rd in ($runtimeDirs | Select-Object -Unique)) {
+    if (-not (Test-Path -LiteralPath $rd)) { continue }
+    $self = $PSCommandPath
+    Get-ChildItem -LiteralPath $rd -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -ne $self } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    try {
+        Remove-Item -LiteralPath $rd -Recurse -Force -ErrorAction Stop
+        Write-Host "Removed runtime folder: '$rd'" -ForegroundColor Green
+    } catch {
+        Write-Host "Removed the runtime files from '$rd' (the folder itself is in use and was left behind)." -ForegroundColor Yellow
     }
 }
 

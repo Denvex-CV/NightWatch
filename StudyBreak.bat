@@ -6,4 +6,7 @@ if "%~1"=="" if exist "%~dp0StudyBreak.exe" (
     exit /b
 )
 :: Otherwise run PowerShell launcher with arguments forwarded
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0StudyBreak.ps1" %*
+:: The interpreter is named by its full path so it is not resolved
+:: through PATH - a bare name can be replaced by anything able to write
+:: into a PATH folder.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0StudyBreak.ps1" %*

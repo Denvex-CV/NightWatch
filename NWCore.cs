@@ -23,11 +23,36 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
+using System.Text;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 
 namespace NW
 {
+    /// <summary>
+    /// The boot-session fingerprint: how long the machine has been up.
+    ///
+    /// Environment.TickCount is a signed 32-bit int that wraps every 24.8
+    /// days, and widening the wrapped value to long leaves it NEGATIVE -
+    /// which makes every "is this break still from the current boot
+    /// session?" comparison fail the wrong way, so a running break gets
+    /// thrown away and the machine shuts down the user sitting on it.
+    /// GetTickCount64 is the same clock in 64 bits.
+    ///
+    /// IdleMistakeDetector.ps1 and StudyBreak.ps1 use the same P/Invoke,
+    /// so the dialog, the sentinel and this library always agree on the
+    /// fingerprint.
+    /// </summary>
+    public static class Uptime
+    {
+        [DllImport("kernel32.dll")]
+        private static extern ulong GetTickCount64();
+
+        /// <summary>Milliseconds since the machine booted.</summary>
+        public static long Ms { get { return (long)GetTickCount64(); } }
+    }
+
     public static class Theme
     {
         // -----------------------------------------------------------------
@@ -70,9 +95,8 @@ namespace NW
         // ---------------------------------------------------------------
         // The banner art for the header band.
         //
-        // assets/header-art.png is generated from the README hero banner by
-        // generate_header_art.py: the scene re-graded into the app's own
-        // black-and-orange palette, with both edges faded out so it has no
+        // assets/header-art.png is the README hero banner re-graded into the
+        // app's own black-and-orange palette, with both edges faded out so it has no
         // visible border. The script loads it and hands the bitmap over.
         // Null means "not supplied" and the band paints exactly as before.
         // ---------------------------------------------------------------
@@ -1606,6 +1630,227 @@ namespace NW
     }
 
     // ==================================================================
+    // A small, strict JSON reader for the flat object NightWatch writes.
+    //
+    // The state file used to be searched with raw substring matching
+    // (json.Contains("\"Active\": true")), which matched values that were
+    // not the field at all, and which could not tell a boolean from the
+    // STRING "false". This parser reads the object properly and keeps the
+    // JSON type of every value, so the C# side and the PowerShell side
+    // agree on exactly what a valid break state is.
+    // ==================================================================
+    internal static class FlatJson
+    {
+        public static bool TryParseObject(string text, out Dictionary<string, object> result)
+        {
+            result = null;
+            if (string.IsNullOrEmpty(text)) return false;
+            int i = 0;
+            object value;
+            if (!ParseValue(text, ref i, out value)) return false;
+            SkipWhitespace(text, ref i);
+            if (i != text.Length) return false;
+            var dict = value as Dictionary<string, object>;
+            if (dict == null) return false;
+            result = dict;
+            return true;
+        }
+
+        /// <summary>Returns the value only when it really is a JSON boolean.</summary>
+        public static bool TryGetBool(Dictionary<string, object> obj, string key, out bool value)
+        {
+            value = false;
+            if (obj == null) return false;
+            object raw;
+            if (!obj.TryGetValue(key, out raw)) return false;
+            if (!(raw is bool)) return false;
+            value = (bool)raw;
+            return true;
+        }
+
+        /// <summary>Returns the value only when it really is a JSON number.</summary>
+        public static bool TryGetInt64(Dictionary<string, object> obj, string key, out long value)
+        {
+            value = 0;
+            if (obj == null) return false;
+            object raw;
+            if (!obj.TryGetValue(key, out raw)) return false;
+            if (raw is long) { value = (long)raw; return true; }
+            if (raw is double) {
+                double d = (double)raw;
+                if (Math.Abs(d) > 9.2e18) return false;
+                value = (long)d;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Returns the value only when it really is a JSON string.</summary>
+        public static bool TryGetString(Dictionary<string, object> obj, string key, out string value)
+        {
+            value = null;
+            if (obj == null) return false;
+            object raw;
+            if (!obj.TryGetValue(key, out raw)) return false;
+            if (!(raw is string)) return false;
+            value = (string)raw;
+            return true;
+        }
+
+        private static void SkipWhitespace(string s, ref int i)
+        {
+            while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+        }
+
+        private static bool Literal(string s, int i, string lit)
+        {
+            if (i + lit.Length > s.Length) return false;
+            return string.CompareOrdinal(s, i, lit, 0, lit.Length) == 0;
+        }
+
+        private static bool ParseValue(string s, ref int i, out object value)
+        {
+            SkipWhitespace(s, ref i);
+            if (i >= s.Length) { value = null; return false; }
+            char c = s[i];
+            if (c == '{') return ParseObject(s, ref i, out value);
+            if (c == '[') return ParseArray(s, ref i, out value);
+            if (c == '"') {
+                string str;
+                if (!ParseString(s, ref i, out str)) { value = null; return false; }
+                value = str;
+                return true;
+            }
+            if (c == 't' && Literal(s, i, "true")) { i += 4; value = true; return true; }
+            if (c == 'f' && Literal(s, i, "false")) { i += 5; value = false; return true; }
+            if (c == 'n' && Literal(s, i, "null")) { i += 4; value = null; return true; }
+            return ParseNumber(s, ref i, out value);
+        }
+
+        private static bool ParseObject(string s, ref int i, out object value)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            i++; // '{'
+            SkipWhitespace(s, ref i);
+            if (i < s.Length && s[i] == '}') { i++; value = dict; return true; }
+            while (true)
+            {
+                SkipWhitespace(s, ref i);
+                string key;
+                if (!ParseString(s, ref i, out key)) { value = null; return false; }
+                SkipWhitespace(s, ref i);
+                if (i >= s.Length || s[i] != ':') { value = null; return false; }
+                i++;
+                object item;
+                if (!ParseValue(s, ref i, out item)) { value = null; return false; }
+                dict[key] = item;
+                SkipWhitespace(s, ref i);
+                if (i < s.Length && s[i] == ',') { i++; continue; }
+                if (i < s.Length && s[i] == '}') { i++; value = dict; return true; }
+                value = null;
+                return false;
+            }
+        }
+
+        private static bool ParseArray(string s, ref int i, out object value)
+        {
+            var list = new List<object>();
+            i++; // '['
+            SkipWhitespace(s, ref i);
+            if (i < s.Length && s[i] == ']') { i++; value = list; return true; }
+            while (true)
+            {
+                object item;
+                if (!ParseValue(s, ref i, out item)) { value = null; return false; }
+                list.Add(item);
+                SkipWhitespace(s, ref i);
+                if (i < s.Length && s[i] == ',') { i++; continue; }
+                if (i < s.Length && s[i] == ']') { i++; value = list; return true; }
+                value = null;
+                return false;
+            }
+        }
+
+        private static bool ParseString(string s, ref int i, out string value)
+        {
+            value = null;
+            if (i >= s.Length || s[i] != '"') return false;
+            i++;
+            var sb = new StringBuilder();
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (c == '"') { i++; value = sb.ToString(); return true; }
+                if (c == '\\')
+                {
+                    i++;
+                    if (i >= s.Length) return false;
+                    char e = s[i];
+                    switch (e)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (i + 4 >= s.Length) return false;
+                            int code;
+                            if (!int.TryParse(s.Substring(i + 1, 4), NumberStyles.HexNumber,
+                                              CultureInfo.InvariantCulture, out code)) return false;
+                            sb.Append((char)code);
+                            i += 4;
+                            break;
+                        default: return false;
+                    }
+                    i++;
+                    continue;
+                }
+                sb.Append(c);
+                i++;
+            }
+            return false;
+        }
+
+        private static bool ParseNumber(string s, ref int i, out object value)
+        {
+            int start = i;
+            if (i < s.Length && (s[i] == '-' || s[i] == '+')) i++;
+            bool any = false;
+            bool isDouble = false;
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (c >= '0' && c <= '9') { any = true; i++; continue; }
+                if (c == '.' || c == 'e' || c == 'E' || c == '-' || c == '+') { isDouble = true; i++; continue; }
+                break;
+            }
+            if (!any) { value = null; return false; }
+            string text = s.Substring(start, i - start);
+            if (!isDouble)
+            {
+                long l;
+                if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out l))
+                {
+                    value = l;
+                    return true;
+                }
+            }
+            double d;
+            if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out d))
+            {
+                value = d;
+                return true;
+            }
+            value = null;
+            return false;
+        }
+    }
+
+    // ==================================================================
     // Standalone high-performance executable entry point.
     //
     // Allows compiling NWCore.cs directly into StudyBreak.exe (winexe),
@@ -1614,7 +1859,31 @@ namespace NW
     // ==================================================================
     public static class Program
     {
-        private static readonly string StatePath = @"C:\ProgramData\NightWatch\break_state.json";
+        /// <summary>
+        /// The state lives in the signed-in user's own profile.
+        ///
+        /// It used to live in C:\ProgramData\NightWatch, a machine-wide
+        /// folder that had to be opened up to BUILTIN\Users so that a
+        /// non-elevated run could append to the log. Any local account
+        /// could then rewrite break_state.json - and a forged "Active":
+        /// true with a far-future expiry switches the sentinel off for
+        /// good. The user's own profile is writable by that user, SYSTEM
+        /// and the administrators, and by nobody else.
+        /// </summary>
+        private static readonly string StatePath = BuildStatePath();
+
+        /// <summary>The machine-wide folder used by earlier versions.</summary>
+        private static readonly string LegacyStatePath = @"C:\ProgramData\NightWatch\break_state.json";
+
+        private static string BuildStatePath()
+        {
+            string local = "";
+            try { local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); }
+            catch { }
+            if (string.IsNullOrEmpty(local)) local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            if (string.IsNullOrEmpty(local)) local = Path.GetTempPath();
+            return Path.Combine(local, "NightWatch", "break_state.json");
+        }
 
         [STAThread]
         public static void Main(string[] args)
@@ -1661,54 +1930,63 @@ namespace NW
             bool isActive = false;
             int durationMinutes = 30;
             DateTime expiresAt = DateTime.Now.AddMinutes(30);
-            long bootUptimeMs = (long)Environment.TickCount;
 
-            if (File.Exists(StatePath)) {
-                try {
-                    string json = File.ReadAllText(StatePath);
-                    isActive = json.Contains("\"Active\": true") || json.Contains("\"Active\":true");
-                    if (isActive) {
-                        int uptimeIdx = json.IndexOf("\"BootUptimeMs\":");
-                        if (uptimeIdx >= 0) {
-                            string sub = json.Substring(uptimeIdx + 15).TrimStart(' ', ':');
-                            int end = 0;
-                            while (end < sub.Length && (char.IsDigit(sub[end]) || sub[end] == '-')) end++;
-                            long savedUptime;
-                            if (long.TryParse(sub.Substring(0, end), out savedUptime)) {
-                                if (savedUptime > bootUptimeMs) isActive = false;
-                            }
-                        }
-                        int expIdx = json.IndexOf("\"ExpiresAt\":");
-                        if (expIdx >= 0) {
-                            int q1 = json.IndexOf('"', expIdx + 12);
-                            if (q1 >= 0) {
-                                int q2 = json.IndexOf('"', q1 + 1);
-                                if (q2 > q1) {
-                                    string expStr = json.Substring(q1 + 1, q2 - q1 - 1);
-                                    DateTime exp;
-                                    if (DateTime.TryParse(expStr, out exp)) {
-                                        expiresAt = exp;
-                                        if (DateTime.Now > exp) isActive = false;
-                                    } else {
-                                        isActive = false;
-                                    }
-                                }
-                            }
-                        } else {
-                            isActive = false;
-                        }
-                        int durIdx = json.IndexOf("\"DurationMinutes\":");
-                        if (durIdx >= 0) {
-                            string sub = json.Substring(durIdx + 18).TrimStart(' ', ':');
-                            int end = 0;
-                            while (end < sub.Length && char.IsDigit(sub[end])) end++;
-                            int d;
-                            if (int.TryParse(sub.Substring(0, end), out d) && d > 0) durationMinutes = d;
-                        }
-                    }
-                } catch {
-                    isActive = false;
+            // The boot-session fingerprint. GetTickCount64, not
+            // Environment.TickCount: the latter is a signed 32-bit int
+            // that wraps every 24.8 days, and the wrapped value stays
+            // negative when widened to long - so every "is this break
+            // still from the current boot session?" comparison would fail
+            // the wrong way and a running break would be thrown away.
+            long bootUptimeMs = Uptime.Ms;
+
+            // The per-user state wins; the machine-wide folder is consulted
+            // only when the per-user file does not exist yet, so an upgrade
+            // does not throw away a break that is already running.
+            string[] candidates = File.Exists(StatePath)
+                ? new string[] { StatePath }
+                : new string[] { LegacyStatePath };
+
+            foreach (string candidate in candidates)
+            {
+                if (!File.Exists(candidate)) continue;
+                string json;
+                try { json = File.ReadAllText(candidate); }
+                catch { continue; }
+
+                Dictionary<string, object> fields;
+                if (!FlatJson.TryParseObject(json, out fields)) continue;
+
+                bool active;
+                if (!FlatJson.TryGetBool(fields, "Active", out active)) continue;
+                if (!active) continue;
+
+                long storedUptime;
+                if (!FlatJson.TryGetInt64(fields, "BootUptimeMs", out storedUptime)) continue;
+                if (storedUptime > bootUptimeMs) continue;
+
+                string expiryText;
+                if (!FlatJson.TryGetString(fields, "ExpiresAt", out expiryText)) continue;
+                DateTime exp;
+                if (!DateTime.TryParse(expiryText, CultureInfo.InvariantCulture,
+                                       DateTimeStyles.RoundtripKind, out exp)) continue;
+                if (DateTime.Now > exp) continue;
+                // A break may not claim more than 24 hours of remaining
+                // validity. The dialog never offers more than 1440
+                // minutes, so a state that does is not one of ours - it
+                // is the shape a forged "switch the sentinel off for
+                // good" file takes.
+                if ((exp - DateTime.Now) > TimeSpan.FromHours(24)) continue;
+
+                isActive = true;
+                expiresAt = exp;
+
+                long durationValue;
+                if (FlatJson.TryGetInt64(fields, "DurationMinutes", out durationValue) &&
+                    durationValue > 0 && durationValue <= 1440)
+                {
+                    durationMinutes = (int)durationValue;
                 }
+                break;
             }
 
             if (isActive) {
@@ -1737,26 +2015,83 @@ namespace NW
 
         private static void SaveActive(int minutes, DateTime expiresAt, long uptime)
         {
-            try {
-                string dir = Path.GetDirectoryName(StatePath);
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            try
+            {
                 string json = string.Format(
                     "{{\r\n  \"Active\": true,\r\n  \"Timestamp\": \"{0:o}\",\r\n  \"Mode\": \"OnBreak\",\r\n  \"DurationMinutes\": {1},\r\n  \"ExpiresAt\": \"{2:o}\",\r\n  \"BootUptimeMs\": {3}\r\n}}",
                     DateTime.Now, minutes, expiresAt, uptime);
-                File.WriteAllText(StatePath, json);
-            } catch { }
+                WriteStateAtomic(json);
+            }
+            catch { }
         }
 
         private static void SaveInactive()
         {
-            try {
-                string dir = Path.GetDirectoryName(StatePath);
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            try
+            {
                 string json = string.Format(
                     "{{\r\n  \"Active\": false,\r\n  \"Timestamp\": \"{0:o}\",\r\n  \"Mode\": \"Working\"\r\n}}",
                     DateTime.Now);
-                File.WriteAllText(StatePath, json);
-            } catch { }
+                WriteStateAtomic(json);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Writes the state file without ever leaving it half-written.
+        ///
+        /// File.WriteAllText truncates the target and then writes it. A
+        /// crash, a power cut or a full disk between those two steps leaves
+        /// a broken JSON file, the break is then unreadable, it is thrown
+        /// away, and the machine shuts down a user who is sitting on a
+        /// break. Writing to a temporary name in the same folder and
+        /// moving it over the target means the file is either the old one
+        /// or the new one, never half of either.
+        /// </summary>
+        private static void WriteStateAtomic(string json)
+        {
+            string dir = Path.GetDirectoryName(StatePath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            // Refuse to write through a reparse point. A symlink planted
+            // in a writable folder would otherwise turn this write into an
+            // arbitrary-file overwrite, because WriteAllText follows the
+            // link.
+            try
+            {
+                var info = new FileInfo(StatePath);
+                if (info.Exists && (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new IOException("Refusing to write through a reparse point: " + StatePath);
+                }
+            }
+            catch (FileNotFoundException) { }
+
+            // A UNIQUE temp name. The dialog and the elevated sentinel both
+            // write the same state file, and a fixed name means one can
+            // move the other's half-written content into place.
+            string tmp = StatePath + "." + System.Diagnostics.Process.GetCurrentProcess().Id
+                       + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            try
+            {
+                if (File.Exists(StatePath))
+                {
+                    File.Replace(tmp, StatePath, null);
+                }
+                else
+                {
+                    File.Move(tmp, StatePath);
+                }
+            }
+            catch
+            {
+                try { if (File.Exists(StatePath)) File.Delete(StatePath); } catch { }
+                File.Move(tmp, StatePath);
+            }
         }
     }
 }

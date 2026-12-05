@@ -10,5 +10,9 @@ If WScript.Arguments.Count = 0 And fso.FileExists(exePath) Then
 End If
 
 ' Script path: launch PowerShell script with window hidden (zero console flash)
+' The interpreter is named by its full path so it is not resolved
+' through PATH - a bare name can be replaced by anything able to write
+' into a PATH folder.
 psScript = scriptDir & "\StudyBreak.ps1"
-WshShell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File """ & psScript & """", 0, False
+psExe = WshShell.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\WindowsPowerShell\v1.0\powershell.exe"
+WshShell.Run """" & psExe & """ -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File """ & psScript & """", 0, False

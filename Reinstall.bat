@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 title NightWatch Reinstaller
 cd /d "%~dp0"
 

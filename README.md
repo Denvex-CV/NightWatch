@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://microsoft.com"><img src="https://img.shields.io/badge/Platform-Windows%2011%20%7C%2010-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Platform"></a>
   <a href="https://github.com/PowerShell/PowerShell"><img src="https://img.shields.io/badge/PowerShell-5.1%20%7C%207%2B-5391FE?style=for-the-badge&logo=powershell&logoColor=white" alt="PowerShell"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-D22128?style=for-the-badge&logo=apache&logoColor=white" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge" alt="License"></a>
   <a href="https://github.com/OFFICIAL-ZXKTS/NightWatch"><img src="https://img.shields.io/badge/Maintained%3F-Yes-brightgreen?style=for-the-badge" alt="Maintained"></a>
 </p>
 
@@ -47,13 +47,12 @@ Every dialog's header now shows a piece of the README hero banner — the mug, t
 
 The strip keeps its proportions and shrinks with the window, so the narrower dialogs get a smaller piece of the same art rather than a squashed one.
 
-**The artwork is generated, not painted by hand.**
+**The artwork is checked in, not built at install time.**
 
 | File | What it is |
 | :--- | :--- |
 | `assets/banner-hero.png` | The 16:9 hero banner, built from the NightWatch artwork |
 | `assets/header-art.png` | The banner's scene, re-graded for the header band |
-| `generate_header_art.py` | Builds the second from the first |
 
 **Nothing depends on it.**
 
@@ -107,7 +106,7 @@ NightWatch watches one thing: whether you are still at the keyboard.
 | Your Action | What NightWatch sees | What Happens |
 | :--- | :--- | :--- |
 | 🟢 **You Click the Button** (or press `Ctrl+Alt+B`) | An intentional break is active | Sends the break signal. The 30-minute auto-shutdown is **paused**, so your downloads and music keep running. |
-| 🔴 **You Do NOTHING** (Accidentally fell asleep) | No break signal, and 30 minutes idle | The background watcher **executes a clean forced shutdown** to protect your battery and SSD. |
+| 🔴 **You Do NOTHING** (Accidentally fell asleep) | No break signal, and 30 minutes idle | The background watcher **shuts the machine down** to protect your battery and SSD — forced if the screen is locked (you are away), graceful if it is unlocked (you may be there). |
 
 ---
 
@@ -130,7 +129,7 @@ graph TD
 
     B -- NO: You fell asleep (Dead Silence) --> G[Computer idles for 30 minutes]
     G --> H[Watcher checks: Was break signal given?]
-    H -- NO SIGNAL FOUND --> I[Clean Forced Shutdown: Battery & SSD Protected!]
+    H -- NO SIGNAL FOUND --> I[Shutdown: Battery & SSD Protected!]
 ```
 
 ---
@@ -141,12 +140,13 @@ graph TD
 - **🔄 The Clock Resets When You Come Back**: Unlocking the screen and logging in are *secure-desktop* input, and `GetLastInputInfo` cannot see it — so the counter kept running while you were actually back at the machine, and the PC could shut down seconds after you unlocked it. NightWatch now tracks the idle time itself and restarts the clock the moment it can prove you are back.
 - **🔊 30-Second Warning Beep Countdown**: Plays audible warning beeps before shutting down. Moving the mouse, tapping any key, or unlocking the screen during the beeps instantly aborts the shutdown. The alarm holds the system and the display awake while it runs, so the tone is never swallowed by a suspended audio device (lid closed / screen timed out).
 - **🎨 The Real NightWatch Icon**: The header shows the actual artwork from `assets/icon.png`, the same picture the Desktop shortcut uses, and the window carries the real icon in its title bar. The finished tile is cached next to the compiled library, so it costs a couple of milliseconds per launch instead of decoding an 818×818 PNG every time.
-- **🖼️ The Banner Art in the Header**: Every dialog's header band carries a piece of the README hero banner — the mug, the rising steam and the open book — re-graded into the app's own black-and-orange palette by `generate_header_art.py`, with both edges faded out so the strip has no visible border. The status chip always stays on clean black. If `assets/header-art.png` is missing the band paints exactly as it did before, so the UI never depends on it.
+- **🖼️ The Banner Art in the Header**: Every dialog's header band carries a piece of the README hero banner — the mug, the rising steam and the open book — re-graded into the app's own black-and-orange palette, with both edges faded out so the strip has no visible border. The status chip always stays on clean black. If `assets/header-art.png` is missing the band paints exactly as it did before, so the UI never depends on it.
 - **⏱️ Timed Breaks That End Themselves**: Press **`Ctrl + Alt + B`** (or double-click the icon) and a dialog asks how long your break lasts — pick **15 / 30 / 40 / 60 min** or type any custom value. Auto-shutdown stays paused for exactly that long, then arms itself again. You never have to click again to turn it off.
 - **🔁 Boot-Session Aware Breaks**: Every break is stamped with the current OS boot session. **Restarting or shutting down the PC cancels the break** (a break can't survive a reboot you didn't plan), while **sleep and hibernate preserve it**, since those keep the same boot session.
-- **🛡️ Accidental Sleep Defense**: If you truly fall asleep with no break active, NightWatch executes a clean forced shutdown (`shutdown /s /f /t 0`) to protect your battery and SSD.
-- **🔇 Boot Beep Suppression**: If a shutdown is ever flagged as unsuccessful, Windows plays a short beep at the next boot and offers the recovery menu. The installer sets `bootstatuspolicy ignoreallfailures` and `recoveryenabled no` on every Windows Boot Loader entry so that neither happens — whatever caused the flag. Every `bcdedit` command's real output is printed and the setting is read back afterwards, so a silent failure is not possible.
-- **🔒 No Desktop Writes**: All break state lives in `C:\ProgramData\NightWatch\break_state.json`, so the sentinel never modifies Desktop files and cannot trigger icon refresh or flicker.
+- **🛡️ Accidental Sleep Defense**: If you truly fall asleep with no break active, NightWatch shuts the machine down to protect your battery and SSD. **How** it shuts down depends on whether you are there: with the screen **locked** you are definitively away, so the shutdown is forced and immediate; with the screen **unlocked** you might be sitting in front of it, so the shutdown is graceful — applications get 60 seconds to close, nothing is force-killed, and anything with unsaved work can hold the shutdown off.
+- **🔇 Boot Beep Suppression**: If a shutdown is ever flagged as unsuccessful, Windows plays a short beep at the next boot and offers the recovery menu. The installer sets `bootstatuspolicy ignoreallfailures` on every Windows Boot Loader entry, which suppresses both the beep and the automatic recovery prompt. The recovery menu itself is **left in place** — NightWatch shuts the machine down uncleanly by design, so a boot that goes wrong afterwards needs those options to still be there. Every `bcdedit` command's real output is printed and the setting is read back afterwards, so a silent failure is not possible.
+- **🔒 No Desktop Writes**: All break state lives in your own user profile (`%LOCALAPPDATA%\NightWatch\break_state.json`), so the sentinel never modifies Desktop files and cannot trigger icon refresh or flicker. It also means no other account on the machine can read or rewrite it.
+- **🔐 Installed Where Only Admins Can Change It**: The runtime is installed into `C:\Program Files\NightWatch`, the scheduled task runs from there, and every installed file has a recorded SHA-256 that the sentinel checks against before it acts. Before v4.1 the elevated task ran a script from wherever you unpacked the zip — usually a folder you could write to, which turned the scheduler into a privilege-escalation gadget.
 - **🔋 Full Battery & AC Support**: Configured to run whether on laptop battery or plugged into wall power.
 - **⚙️ Runs in the background**: Elevated and launched by `SilentRunner.vbs`, so there is no console window, no focus stealing and no desktop flicker.
 
@@ -164,17 +164,20 @@ NightWatch/
 │   ├── banner-hero.png         # The README hero banner (16:9)
 │   └── header-art.png          # The banner, re-graded for the header band
 ├── NWCore.cs                  # The UI library: custom controls + the three dialogs
-├── generate_header_art.py     # Builds header-art.png from banner-hero.png
+├── tools/
+│   └── build-release.ps1       # Compiles StudyBreak.exe, writes SHA256SUMS, builds the zip
 ├── StudyBreak.ps1              # Launcher: loads NWCore.cs, handles the break state
 ├── StudyBreak.exe              # Compiled fast path: opens the dialog without PowerShell
 ├── StudyBreak.vbs              # Launcher: prefers the .exe, falls back to the script
 ├── StudyBreak.bat              # Standalone batch launcher
 ├── IdleMistakeDetector.ps1     # 30-minute idle watcher & safety shutdown engine
 ├── SilentRunner.vbs            # Zero-window invisible launcher for Task Scheduler
-├── Install-StudySafetySystem.ps1 # Automated installer (configures Task Scheduler & custom icon)
+├── Install-StudySafetySystem.ps1 # Automated installer (protected runtime, ACLs, Task Scheduler & custom icon)
 ├── Reinstall.bat               # 1-click self-elevating reinstaller
 ├── Uninstall-StudySafetySystem.ps1 # One-click removal script
-├── LICENSE                     # Official Apache 2.0 License
+├── Test-IdleResolution.ps1     # Regression test for the idle-clock logic
+├── Test-SecurityControls.ps1   # Regression test for every security control
+├── LICENSE                     # MIT License
 └── README.md                   # Documentation
 ```
 
@@ -213,10 +216,17 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
 
 The installer will automatically:
+- Copy the runtime into `C:\Program Files\NightWatch` and lock that folder so only administrators and SYSTEM can change it. The scheduled task runs from there — not from this folder — so nothing you can write can be executed with elevated rights.
+- Record a SHA-256 for every installed file in `install-manifest.json`. The sentinel and the launcher check their own hash before they run, and refuse to act on a file that does not match.
+- Lock down the old shared state folder at `C:\ProgramData\NightWatch`, which earlier versions opened up to every local account.
 - Enable Windows Deep Hibernation (`powercfg /hibernate on`).
 - Suppress the dirty-boot beep with `bcdedit /set {default} bootstatuspolicy IgnoreAllFailures` so forced shutdowns never trigger a beep at next boot.
 - Create your **Study Break** Desktop icon with the custom 3D icon and `Ctrl + Alt + B` hotkey.
 - Register the 30-minute idle detector in Windows Task Scheduler with full battery support and 100% silent execution.
+
+> **After upgrading:** run the installer again. Until you do, the task still points at
+> this folder and the old shared state folder is still writable by every local
+> account. `Test-SecurityControls.ps1` tells you which of the two is true.
 
 ---
 
@@ -276,11 +286,20 @@ The installer will automatically:
 2. After **30 minutes of no mouse/keyboard activity**, the background watcher runs.
 3. It detects that no intentional break signal exists.
 4. It sounds a **30-second warning beep countdown**. Touching the mouse or keyboard cancels it immediately.
-5. If ignored for 30 seconds, it performs a clean, forced shutdown to protect your battery and hardware.
+5. If ignored for 30 seconds, it shuts the machine down to protect your battery and hardware — forced if the screen is locked, graceful if it is unlocked.
 
    Touching the mouse, tapping a key, or unlocking the screen during the
-   countdown cancels it immediately — NightWatch never powers off a machine
-   you are standing in front of.
+   countdown cancels it immediately.
+
+   > **What this actually guarantees.** NightWatch measures *activity*, not
+   > presence. If you are sitting at the desk watching a film or thinking, and
+   > you do not touch the mouse or keyboard for the whole 30 minutes, the
+   > countdown runs and the machine shuts down. The two things it does prove
+   > are that you were not *at the machine* — the session was locked or the
+   > machine was asleep — and that you were given a warning you could hear.
+   > If the alarm cannot produce any audible tone (no audio output, or the
+   > system volume muted), NightWatch leaves the machine on rather than
+   > shutting down after a warning nobody could hear.
 
 ---
 
@@ -306,10 +325,17 @@ in between and the break is stale.
 
 ### Nothing touches your Desktop
 
-Break state lives entirely in `C:\ProgramData\NightWatch\break_state.json`.
-Earlier versions dropped a `break_marker.txt` on the Desktop; that is gone, so
-the sentinel no longer modifies Desktop files and cannot trigger a desktop
-icon refresh or flicker.
+Break state lives entirely in `%LOCALAPPDATA%\NightWatch\break_state.json`, inside
+your own user profile. Earlier versions dropped a `break_marker.txt` on the
+Desktop; that is gone, so the sentinel no longer modifies Desktop files and cannot
+trigger a desktop icon refresh or flicker.
+
+Before v4.1 the state lived in the machine-wide `C:\ProgramData\NightWatch`, which
+the installer had to grant to **every** local account so a non-elevated run could
+append to the log. That let any account on the machine rewrite the break state and
+switch the sentinel off. The state now lives where only you, SYSTEM and the
+administrators can reach it. The old folder is still read once, so a break that
+was already running survives the upgrade.
 
 ---
 
@@ -318,19 +344,25 @@ icon refresh or flicker.
 If a shutdown is ever flagged as unsuccessful, Windows plays a short beep at the
 next boot while `wininit.exe` offers the recovery menu.
 
-The installer now applies the settings to **every** Windows Boot Loader entry,
+The installer now applies the setting to **every** Windows Boot Loader entry,
 not just `{default}` — `bcdedit` rejects an identifier it does not know, and
 the old installer only ever tried `{default}`, so the setting could fail
 silently:
 
 ```powershell
 bcdedit /set {current} bootstatuspolicy ignoreallfailures
-bcdedit /set {current} recoveryenabled no
 ```
 
 Every `bcdedit` command's real output is printed, and the value is read back
 with `bcdedit /enum {current}` afterwards, so you can always confirm it took
 effect.
+
+> **The recovery menu stays available.** Earlier versions also set
+> `recoveryenabled no`, which deleted the recovery menu from every boot entry.
+> That was not needed for the beep — `bootstatuspolicy` alone suppresses both
+> the beep and the automatic recovery prompt — and it removed the escape
+> hatch you need if the machine ever fails to boot after a forced shutdown.
+> The installer now clears that old setting and leaves the menu in place.
 
 > **Note:** on this machine the last forced shutdown was recorded by Windows as
 > *successful* (`Kernel-Boot` event 20), so no boot beep came from that
@@ -421,8 +453,7 @@ and restarts the clock whenever it can prove you are present:
 | The Win32 counter moved backwards | Real keyboard/mouse activity — restart the clock |
 | The session is locked and stays locked | You are away — keep counting, and shut down after 30 minutes |
 
-Unlocking the screen *during* the alarm also cancels it. NightWatch will never
-power off a machine you are standing in front of.
+Unlocking the screen *during* the alarm also cancels it.
 
 ### Check that the alarm can be heard
 
@@ -468,10 +499,56 @@ $targetIdleSeconds = 1800   # 30 minutes
 **A:** Standard Sleep continues drawing battery to keep RAM active (wasting 15%–30% overnight and keeping the laptop warm in a backpack). Hibernate dumps RAM state directly to your SSD and drops power consumption to **absolute zero**.
 
 #### Q: My PC beeps once at boot. Is that NightWatch?
-**A:** Two different things can beep at boot. Windows itself plays a short beep when a shutdown is flagged as unsuccessful — the installer suppresses that with `bootstatuspolicy ignoreallfailures` and `recoveryenabled no`, applied to every boot entry. If what you hear is instead the *NightWatch warning alarm*, that is the idle detector reaching 30 minutes; v4.0 stops it from starting up on its own right after a restart. Run `.\IdleMistakeDetector.ps1 -Test` to see exactly what the sentinel sees, and `.\IdleMistakeDetector.ps1 -DryRun` to watch it decide without it ever powering the machine off.
+**A:** Two different things can beep at boot. Windows itself plays a short beep when a shutdown is flagged as unsuccessful — the installer suppresses that with `bootstatuspolicy ignoreallfailures`, applied to every boot entry. If what you hear is instead the *NightWatch warning alarm*, that is the idle detector reaching 30 minutes; v4.0 stops it from starting up on its own right after a restart. Run `.\IdleMistakeDetector.ps1 -Test` to see exactly what the sentinel sees, and `.\IdleMistakeDetector.ps1 -DryRun` to watch it decide without it ever powering the machine off.
 
 #### Q: Will this close my unsaved files if I fall asleep?
-**A:** If you fall asleep without hitting the break button, it executes `shutdown /s /f /t 0` to preserve the hardware. We strongly recommend using browser session restore (Chrome/Edge $\rightarrow$ *"Continue where you left off"*) and Auto-Save in your text editors (VS Code, Word, etc.).
+**A:** If you fall asleep without hitting the break button, it shuts the machine down to preserve the hardware. **How** depends on whether you are there:
+
+- **Screen locked** — you are definitively away, so the shutdown is forced and immediate (`shutdown /s /f /t 0`). Nothing on screen was being looked at, and the battery is being drained for nothing.
+- **Screen unlocked** — you *might* be in front of it (watching a film, thinking, or asleep with the screen on). The shutdown is then graceful (`shutdown /s /t 60`): applications get a minute to close, nothing is force-killed, and if one of them has unsaved work it holds the shutdown off and the machine stays on.
+
+Either way, we strongly recommend browser session restore (Chrome/Edge → *"Continue where you left off"*) and Auto-Save in your text editors (VS Code, Word, etc.).
+
+---
+
+## 🔐 Security
+
+NightWatch runs an **elevated** scheduled task on your machine, so it is worth
+being precise about who can change what it reads. v4.1 was audited end to end
+and the following are now enforced in code:
+
+| Control | What it stops |
+| :--- | :--- |
+| Runtime installed in `C:\Program Files\NightWatch` | The elevated task no longer executes code from a folder your user account can write to. |
+| `install-manifest.json` with a SHA-256 per file | A modified sentinel is refused instead of being trusted to power the machine off. |
+| Break state in `%LOCALAPPDATA%\NightWatch` | Other local accounts can no longer rewrite the break state, the idle clock or the log. |
+| Legacy folder reduced to read-only | Installs that predate v4.1 get repaired on the next run of the installer. |
+| Every state field type-checked | `"Active": "false"` used to read as `true` in PowerShell, which silently disabled the sentinel. |
+| Atomic state writes | A crash can no longer leave a half-written file that discards your break and shuts the machine down. |
+| 64-bit uptime counter | A machine up for more than 24.8 days no longer throws away a running break. |
+| Signed, content-keyed DLL cache | A tampered cached UI library is detected and rebuilt, and the cache key can no longer collide. |
+| XML-escaped task paths | An install path containing `&` no longer breaks task registration. |
+| Bounded, rotating log | The log can no longer grow without limit, and its history is append-only for standard accounts. |
+
+Two suites guard all of this:
+
+```powershell
+# The idle-clock behaviour (the bug that shut the machine down in your face)
+.\Test-IdleResolution.ps1
+
+# Every security control above, plus the live ACL and task checks
+.\Test-SecurityControls.ps1
+```
+
+Both run in CI on every push and pull request, alongside CodeQL for the C# and
+PowerShell sources.
+
+> **One trade-off worth knowing:** with the screen **locked**, the shutdown is
+> forced (`shutdown /s /f /t 0`), so unsaved work in a background app is lost.
+> That is deliberate — a blocked shutdown would leave the laptop awake and
+> draining the battery, which is the opposite of what this tool is for. With the
+> screen **unlocked** the shutdown is graceful and nothing is force-killed. Use
+> a break before you step away.
 
 ---
 
@@ -485,12 +562,17 @@ To cleanly remove the shortcut and scheduled task:
 .\Uninstall-StudySafetySystem.ps1
 ```
 
-> The `bcdedit` boot-status-policy change is **not** reverted by uninstall. If
-> you want to restore the default behaviour, run
+That removes the scheduled task, the Desktop shortcut, the installed runtime in
+`C:\Program Files\NightWatch`, the old shared state folder, and the per-user
+cache and state under `%LOCALAPPDATA%\NightWatch`.
+
+> The `bcdedit` boot-status-policy change **is** reverted by the uninstaller,
+> for `{current}`, `{default}` and every boot entry the installer touched. If
+> you want to restore the default behaviour by hand instead, run
 > `bcdedit /deletevalue {default} bootstatuspolicy` from an elevated prompt.
 
 ---
 
 ## 📄 License
 
-Distributed under the **[Apache License 2.0](LICENSE)**. Includes patent grants, contributor terms, and trademark protection. Free for personal and commercial use.
+Distributed under the **[MIT License](LICENSE)**. Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files, to deal in the Software without restriction. Free for personal and commercial use.
