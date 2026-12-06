@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     NightWatch Automated Mistake Detector & Idle Sentinel (v4.0)
 .DESCRIPTION
@@ -457,17 +457,43 @@ function Write-JsonAtomic {
     # same state file, and a fixed name means one can move the other's
     # half-written content into place.
     $tmp = "$Path.$PID.$([guid]::NewGuid().ToString('N')).tmp"
+    $script:WriteJsonAtomicUsedFallback = $false
     $utf8 = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($tmp, $json, $utf8)
     try {
         if (Test-Path -LiteralPath $Path) {
-            [System.IO.File]::Replace($tmp, $Path, $null)
+            # File.Replace needs a REAL backup path here.
+            #
+            # Passing $null looks right and is what the C# side does, but
+            # PowerShell converts $null to an EMPTY STRING for a [string]
+            # parameter, and .NET rejects that with "The path is empty".
+            # The call therefore threw on EVERY write, the catch below
+            # ran, and the "atomic" write was in fact a delete followed
+            # by a move - with a window in between where the state file
+            # does not exist. A sentinel that read it in that window saw
+            # "no break" and powered the machine off.
+            #
+            # A real backup path keeps the replacement atomic: the
+            # destination is renamed over in one step, and the old
+            # content is moved aside to be deleted afterwards.
+            $backup = "$Path.$PID.$([guid]::NewGuid().ToString('N')).bak"
+            [System.IO.File]::Replace($tmp, $Path, $backup, $true)
+            try { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop } catch {}
         } else {
             [System.IO.File]::Move($tmp, $Path)
         }
     } catch {
-        # Replace() can fail on odd filesystems. Fall back to a plain
-        # move, which is still better than truncating the target.
+        # The replace failed for a reason other than the missing backup
+        # path. The fallback is NOT atomic: there is a window where the
+        # state file does not exist, and a reader in that window sees
+        # "no break" and powers the machine off.
+        #
+        # The flag and the message exist so this cannot fail silently
+        # again. It did exactly that once: File.Replace was called with
+        # a $null backup path, PowerShell turned that into an empty
+        # string, .NET threw, and every write quietly took this path.
+        $script:WriteJsonAtomicUsedFallback = $true
+        [Console]::Error.WriteLine("NightWatch: the atomic state write fell back to a non-atomic move for '$Path' - $($_.Exception.Message)")
         try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop } catch {}
         [System.IO.File]::Move($tmp, $Path)
     }
@@ -593,6 +619,7 @@ $isBreakActive = $false
 $clearReason = $null
 $breakState = $null
 $breakSource = $null
+$breakSourceText = $null
 
 # The current per-user state wins. The legacy machine-wide folder is
 # consulted ONLY when the per-user file does not exist yet, so an
@@ -606,8 +633,10 @@ if (Test-Path -LiteralPath $stateFile) {
 
 foreach ($cand in $stateCandidates) {
     $raw = $null
+    $rawText = $null
     try {
-        $raw = Get-Content -LiteralPath $cand -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $rawText = Get-Content -LiteralPath $cand -Raw -ErrorAction Stop
+        $raw = $rawText | ConvertFrom-Json -ErrorAction Stop
     } catch {
         $raw = $null
     }
@@ -615,6 +644,13 @@ foreach ($cand in $stateCandidates) {
     if ($parsed) {
         $breakState = $parsed
         $breakSource = $cand
+        # The EXACT bytes we read. The compare-and-swap below compares
+        # these, not a parsed field: ConvertFrom-Json turns an ISO
+        # timestamp into a DateTime under PowerShell 7 and leaves it a
+        # String under PowerShell 5.1, so a field comparison silently
+        # compares "" with "" and never detects a change. The raw text is
+        # the same under both.
+        $breakSourceText = $rawText
         break
     }
     $clearReason = "Break state is unreadable or malformed. Break discarded for safety."
@@ -654,14 +690,18 @@ if ($clearReason -and $breakSource) {
     # while this run was deciding the old one was stale. Writing the
     # cleared state now would wipe that break and the machine would
     # power off while the user believes a break is running.
+    #
+    # The comparison is on the RAW FILE TEXT, not on a parsed field.
+    # ConvertFrom-Json parses an ISO timestamp into a DateTime under
+    # PowerShell 7 but leaves it a String under PowerShell 5.1, so
+    # comparing a parsed timestamp would compare "" with "" under
+    # PowerShell 7 and never detect the change - exactly the case the
+    # compare-and-swap exists for.
     $stillOurs = $true
     if ($breakState) {
         try {
-            $current = Get-Content -LiteralPath $breakSource -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-            $curStamp = ""
-            $p = $current.PSObject.Properties['Timestamp']
-            if ($null -ne $p -and $p.Value -is [string]) { $curStamp = $p.Value }
-            if ($curStamp -ne $breakState.Timestamp) { $stillOurs = $false }
+            $nowText = Get-Content -LiteralPath $breakSource -Raw -ErrorAction Stop
+            if ($nowText -ne $breakSourceText) { $stillOurs = $false }
         } catch {
             $stillOurs = $false
         }

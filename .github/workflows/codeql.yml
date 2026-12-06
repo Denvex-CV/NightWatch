@@ -83,3 +83,26 @@ jobs:
       - name: Security-control regression suite
         shell: pwsh
         run: ./Test-SecurityControls.ps1
+
+      # The release archive ships a checksum manifest. If a source file
+      # is edited without re-running tools/build-release.ps1, the
+      # manifest describes a tree that no longer exists and the archive
+      # would ship checksums that do not match what is inside it.
+      - name: Verify SHA256SUMS matches the tree
+        shell: pwsh
+        run: |
+          $bad = 0
+          Get-Content ./SHA256SUMS | ForEach-Object {
+            if ($_ -notmatch '^([0-9a-f]{64})\s+(.+)$') { return }
+            $want = $Matches[1]
+            $rel = $Matches[2].Trim()
+            $p = Join-Path $PSScriptRoot ($rel.Replace('/', '\'))
+            if (-not (Test-Path -LiteralPath $p)) { Write-Host "MISSING  $rel"; $bad++; return }
+            $have = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($have -ne $want) { Write-Host "MISMATCH $rel"; $bad++ }
+          }
+          if ($bad -gt 0) {
+            Write-Error "$bad file(s) do not match SHA256SUMS - run tools/build-release.ps1 and commit the result."
+            exit 1
+          }
+          Write-Host "SHA256SUMS matches the tree."

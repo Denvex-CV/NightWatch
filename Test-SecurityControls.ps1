@@ -316,6 +316,137 @@ Check "A21b a failed lock-down is fatal" `
 # -----------------------------------------------------------------
 Check "A22 the installer builds the UI binary from the installed source" `
     ($installer -match 'target:winexe' -and $installer -match '\$runtimeCoreCs' -and $installer -match 'Compiling it here, from the NWCore\.cs') "the binary is not built from the installed source"
+# -----------------------------------------------------------------
+# A23. The checksum manifest must match the tree.
+#
+# The manifest is written by tools/build-release.ps1. If a source file
+# is edited afterwards and the build is not re-run, the manifest
+# describes a tree that no longer exists - and the release archive
+# would ship checksums that do not match the files inside it. This
+# caught itself once during the audit, so it is now checked both here
+# and in CI.
+# -----------------------------------------------------------------
+$sumsPath = Join-Path $scriptDir 'SHA256SUMS'
+if (-not (Test-Path -LiteralPath $sumsPath)) {
+    Check "A23 the checksum manifest exists" $false "SHA256SUMS is missing"
+} else {
+    $stale = @()
+    $missing = @()
+    foreach ($line in (Get-Content -LiteralPath $sumsPath)) {
+        if ($line -notmatch '^([0-9a-f]{64})\s+(.+)$') { continue }
+        $want = $Matches[1]
+        $rel = $Matches[2].Trim()
+        $p = Join-Path $scriptDir ($rel.Replace('/', '\'))
+        if (-not (Test-Path -LiteralPath $p)) { $missing += $rel; continue }
+        $have = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($have -ne $want) { $stale += $rel }
+    }
+    Check "A23 every file in SHA256SUMS exists" ($missing.Count -eq 0) "missing: $($missing -join ', ')"
+    Check "A23 SHA256SUMS matches the current tree" ($stale.Count -eq 0) "stale: $($stale -join ', ')"
+}
+
+Write-Host ""
+Write-Host "--- PART C: functional checks ---" -ForegroundColor Cyan
+Write-Host ""
+
+# -----------------------------------------------------------------
+# C1. The atomic state write must actually be atomic.
+#
+# This is a behavioural test, not a source-pattern test, because the
+# source pattern was exactly what was wrong once already.
+#
+# File.Replace(src, dst, null) looks correct and is what the C# side
+# does - but PowerShell converts $null into an EMPTY STRING for a
+# [string] parameter, and .NET rejects that with "The path is empty".
+# The call therefore threw on EVERY write, the catch ran, and the
+# "atomic" write was in fact a delete followed by a move - with a
+# window in between where the state file did not exist. A sentinel
+# reading the file in that window saw "no break" and powered the
+# machine off while the user was on a break.
+#
+# The test runs the real Write-JsonAtomic from the real scripts against
+# a file that already exists, and checks that the REPLACE path was
+# taken rather than the fallback.
+# -----------------------------------------------------------------
+$probeDir = Join-Path $env:TEMP ("nw_atomic_probe_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+try {
+    foreach ($src in @('IdleMistakeDetector.ps1', 'StudyBreak.ps1')) {
+        $raw = Read-Source $src
+        $start = $raw.IndexOf('function Write-JsonAtomic')
+        if ($start -lt 0) { Check "C1 $src has an atomic writer" $false "Write-JsonAtomic not found"; continue }
+        $brace = 0; $end = -1
+        for ($i = $raw.IndexOf('{', $start); $i -lt $raw.Length; $i++) {
+            if ($raw[$i] -eq '{') { $brace++ }
+            elseif ($raw[$i] -eq '}') { $brace--; if ($brace -eq 0) { $end = $i; break } }
+        }
+        if ($end -lt 0) { Check "C1 $src has an atomic writer" $false "could not parse the function"; continue }
+
+        $fn = $raw.Substring($start, $end - $start + 1)
+        $probe = Join-Path $probeDir ("state_" + [IO.Path]::GetFileNameWithoutExtension($src) + ".json")
+
+        # The function, the two writes and the readings all run inside ONE
+        # scriptblock: a function defined in a scriptblock goes out of scope
+        # the moment that scriptblock returns.
+        $code = @"
+$fn
+
+`$script:WriteJsonAtomicUsedFallback = `$false
+Write-JsonAtomic -Path '$probe' -Object @{ n = 1 }
+`$first = (Test-Path -LiteralPath '$probe') -and ((Get-Content -LiteralPath '$probe' -Raw) -match '"n":\s*1')
+Write-JsonAtomic -Path '$probe' -Object @{ n = 2 }
+`$second = ((Get-Content -LiteralPath '$probe' -Raw) -match '"n":\s*2')
+`$fb = [bool]`$script:WriteJsonAtomicUsedFallback
+[pscustomobject]@{ First = `$first; Second = `$second; Fallback = `$fb }
+"@
+        $r = $null
+        try { $r = & ([scriptblock]::Create($code)) } catch {
+            Check "C1 $src runs its atomic writer" $false $_.Exception.Message
+            continue
+        }
+        if (-not $r) { Check "C1 $src runs its atomic writer" $false "the writer produced no result"; continue }
+
+        Check "C1 $src writes a new state file" ([bool]$r.First) "the first write did not land"
+        Check "C1 $src replaces an existing state file" ([bool]$r.Second) "the second write did not land"
+        Check "C1 $src uses the ATOMIC replace, not the delete-then-move fallback" `
+            (-not [bool]$r.Fallback) "the writer fell back to a non-atomic move"
+
+        # And no backup or temp file may be left behind.
+        $leftovers = @(Get-ChildItem $probeDir -File -ErrorAction SilentlyContinue |
+                       Where-Object { $_.Name -like '*.bak' -or $_.Name -like '*.tmp' })
+        Check "C1 $src leaves no temp or backup files behind" ($leftovers.Count -eq 0) "found $($leftovers.Count) leftover(s)"
+    }
+
+    # The trap itself, checked directly, so the assumption the test rests
+    # on cannot silently change.
+    $dst = Join-Path $probeDir 'primitive.txt'
+    [System.IO.File]::WriteAllText($dst, 'OLD')
+    $staged = Join-Path $probeDir 'primitive.staged'
+    [System.IO.File]::WriteAllText($staged, 'NEW')
+    $nullBackupWorks = $false
+    try {
+        [System.IO.File]::Replace($staged, $dst, $null)
+        $nullBackupWorks = $true
+    } catch { }
+    Check "C2 File.Replace with a null backup path really does throw in PowerShell" `
+        (-not $nullBackupWorks) "it succeeded - the premise of the C1 checks changed, re-verify the writers"
+
+    $dst2 = Join-Path $probeDir 'primitive2.txt'
+    [System.IO.File]::WriteAllText($dst2, 'OLD')
+    $staged2 = Join-Path $probeDir 'primitive2.staged'
+    [System.IO.File]::WriteAllText($staged2, 'NEW')
+    $backup2 = Join-Path $probeDir 'primitive2.bak'
+    $realBackupWorks = $false
+    try {
+        [System.IO.File]::Replace($staged2, $dst2, $backup2, $true)
+        $realBackupWorks = ([System.IO.File]::ReadAllText($dst2) -eq 'NEW')
+    } catch { }
+    Check "C2 File.Replace with a REAL backup path works" $realBackupWorks "the replace did not take effect"
+} finally {
+    try { Get-ChildItem $probeDir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue } catch {}
+    try { Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+}
+
 Write-Host ""
 Write-Host "--- PART B: live assertions ---" -ForegroundColor Cyan
 Write-Host ""

@@ -32,11 +32,11 @@ else points at the current source.
 
 ---
 
-## The complete inventory — 36 findings, all closed
+## The complete inventory — 39 findings, all closed
 
 Two independent white-box audits were run against this codebase: the audit in this document, and a
 second one by a separate reviewer working from the same threat model. Their findings were merged
-and deduplicated. The union is **36 distinct defects and weaknesses**; every one of them is closed
+and deduplicated. The union is **39 distinct defects and weaknesses**; every one of them is closed
 in the current source. Nothing was left open, and nothing was downgraded to "accepted" without
 being written down.
 
@@ -78,6 +78,76 @@ being written down.
 | 34 | F-34 An `(OI)(CI)` grant applied to a file is inherit-only, so the lock-down made every installed file unreadable | High | 1st | **Fixed** — files get a plain grant; the installer verifies readability too |
 | 35 | F-35 The integrity manifest hashed itself | Medium | 1st | **Fixed** — the manifest is excluded from its own file list |
 | 36 | F-36 The compiler stamps a build time, so a shipped binary can never be compared against a rebuild | Medium | 1st | **Fixed** — the installer compiles the binary from the source it just installed |
+| 37 | F-37 `File.Replace(src, dst, $null)` always throws in PowerShell, so the "atomic" write silently fell back to a non-atomic move | High | 3rd | **Fixed** — a real backup path; the fallback is now flagged and loud |
+| 38 | F-38 The compare-and-swap compared a parsed timestamp that is a String under PowerShell 5.1 and a DateTime under PowerShell 7 | Medium | 3rd | **Fixed** — the swap compares the raw file text, identical under both |
+| 39 | F-39 `Write-Log` appends through a hard link if one is planted | Hardening note | 3rd | **Closed by the OS** — Windows refuses to hard-link to a file the caller cannot write |
+
+### The third pass
+
+A third reviewer worked against the *fixed* code, which is the only way to find out whether the
+fixes actually work. It found two more real bugs, and cleared one vector.
+
+**F-37 — the "atomic" write was not atomic, and it failed silently.** `File.Replace(src, dst,
+$null)` is what the C# side does and it is correct there. In PowerShell it is a trap: `$null` is
+converted to an **empty string** for a `[string]` parameter, and .NET rejects that. Measured on
+this machine:
+
+```
+PowerShell 5.1 : Replace(tmp, dst, $null) -> THREW "The path is not of a legal form"
+PowerShell 7   : Replace(tmp, dst, $null) -> THREW "The path is empty. (Parameter 'path')"
+C# (same box) : File.Replace(tmp, dst, null) -> SUCCEEDED
+```
+
+So every PowerShell state write threw, the `catch` ran, and the "atomic" write was in fact a
+removal followed by a move — with a window in between where the state file **did not exist**. A
+sentinel reading it in that window saw "no break" and powered the machine off while the user was
+on a break. The original defect was still there, just moved.
+
+The fix passes a **real** backup path, which keeps the replacement atomic:
+
+```powershell
+$backup = "$Path.$PID.$([guid]::NewGuid().ToString('N')).bak"
+[System.IO.File]::Replace($tmp, $Path, $backup, $true)
+try { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop } catch {}
+```
+
+The fallback now sets a flag and writes a line to stderr, so it can never fail silently again, and
+`Test-SecurityControls.ps1` PART C runs the **real** writer from the **real** scripts against a
+file that already exists and proves the atomic path was taken.
+
+**F-38 — the compare-and-swap compared a value whose type depends on the shell.** The swap
+decided whether the break file had been changed by comparing its `Timestamp` field. But
+`ConvertFrom-Json` turns an ISO-8601 string into a `DateTime` under PowerShell 7 and leaves it a
+`String` under PowerShell 5.1. The comparison was guarded by `-is [string]`, so under PowerShell 7
+both sides were `""`, they always matched, and **the swap never detected a change** — the exact
+case it exists for: the sentinel clobbering a break the user had just started.
+
+The swap now compares the **raw file text** it read against the raw file text on disk. That is
+byte-identical under both shells and cannot be defeated by a type coercion.
+
+**F-39 — a hard link in the state folder would be written through.** `Write-Log` appends, and
+appending *does* follow a hard link — measured:
+
+```
+before, target content: 'ORIGINAL'
+after Add-Content on the LINK, target content: 'ORIGINALAPPENDED'
+```
+
+The mechanism is real, but it is not exploitable: Windows refuses to create a hard link to a file
+the caller cannot write, and creating a symbolic link to a protected file requires Administrator
+rights. Both were tested on this machine:
+
+```
+New-Item -ItemType HardLink    -> "HARDLINK CREATION REFUSED: Access is denied"
+New-Item -ItemType SymbolicLink -> "Administrator privilege required for this operation"
+```
+
+The reparse-point guard added in F-19 stays in place as defence in depth.
+
+**The mutex was checked too.** A named mutex is re-entrant for the thread that owns it, so the
+first test — two instances in one thread — wrongly suggested the guard was broken. Tested with two
+separate processes it works: the holder acquires it, and a challenger in another process gets
+`acquired = False` and exits.
 
 ### The two that only showed up when it was actually installed
 
@@ -404,7 +474,7 @@ a backup, or an explicit `touch` all reproduce the old key, and the dialog then 
 older build. Verified: same length plus same restored timestamp produces an identical key.
 
 **Recommendation.** Key the cache on a content hash. **Implemented** —
-`StudyBreak.ps1:264` (the compiled library) and `StudyBreak.ps1:364` (the brand tile).
+`StudyBreak.ps1:264` (the compiled library) and `StudyBreak.ps1:402-409` (the brand tile).
 
 **Verification.** `Test-SecurityControls.ps1` case **A8**.
 
@@ -870,7 +940,7 @@ repository.
 
 ## What was added to keep it fixed
 
-* `Test-SecurityControls.ps1` — 61 assertions covering every control above, split into
+* `Test-SecurityControls.ps1` — 74 assertions covering every control above, split into
   source-level checks and live checks on the installed machine.
 * `Test-IdleResolution.ps1` — extended with the 32-bit wrap case.
 * Both suites run in CI on every push and pull request, next to CodeQL.

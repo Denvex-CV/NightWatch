@@ -3,7 +3,7 @@ NightWatch v0.4 — a security release
 
 This release is the result of a full white-box security audit of NightWatch. Two
 independent audits were run against the source, their findings merged and
-deduplicated, and all 36 distinct findings were fixed. The full report, with the
+deduplicated, and all 39 distinct findings were fixed. The full report, with the
 evidence for every one of them, is in SECURITY-AUDIT-v4.1.md.
 
 What changed for you

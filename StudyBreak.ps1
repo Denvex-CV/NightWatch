@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     NightWatch Study Break - launcher.
 .DESCRIPTION
@@ -117,15 +117,37 @@ function Write-JsonAtomic {
     # the same state file, and a fixed name means one can move the
     # other's half-written content into place.
     $tmp = "$Path.$PID.$([guid]::NewGuid().ToString('N')).tmp"
+    $script:WriteJsonAtomicUsedFallback = $false
     $utf8 = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($tmp, $json, $utf8)
     try {
         if (Test-Path -LiteralPath $Path) {
-            [System.IO.File]::Replace($tmp, $Path, $null)
+            # File.Replace needs a REAL backup path here.
+            #
+            # Passing $null looks right and is what the C# side does, but
+            # PowerShell converts $null to an EMPTY STRING for a [string]
+            # parameter, and .NET rejects that with "The path is empty".
+            # The call therefore threw on EVERY write, the catch below
+            # ran, and the "atomic" write was in fact a delete followed
+            # by a move - with a window in between where the state file
+            # does not exist. A sentinel that read it in that window saw
+            # "no break" and powered the machine off.
+            #
+            # A real backup path keeps the replacement atomic: the
+            # destination is renamed over in one step, and the old
+            # content is moved aside to be deleted afterwards.
+            $backup = "$Path.$PID.$([guid]::NewGuid().ToString('N')).bak"
+            [System.IO.File]::Replace($tmp, $Path, $backup, $true)
+            try { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop } catch {}
         } else {
             [System.IO.File]::Move($tmp, $Path)
         }
     } catch {
+        # The fallback is NOT atomic - there is a window where the state
+        # file does not exist, and a reader in that window sees "no
+        # break". It is flagged so it can never fail silently again.
+        $script:WriteJsonAtomicUsedFallback = $true
+        [Console]::Error.WriteLine("NightWatch: the atomic state write fell back to a non-atomic move for '$Path' - $($_.Exception.Message)")
         try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop } catch {}
         [System.IO.File]::Move($tmp, $Path)
     }
