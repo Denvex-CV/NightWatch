@@ -298,6 +298,24 @@ Check "A20 the installer no longer disables the recovery menu" `
 Check "A20b the installer clears it from older installs" `
     ($installer -match 'deletevalue \$bcdTarget recoveryenabled') "the old setting is never removed"
 
+# -----------------------------------------------------------------
+# A21. The installer must VERIFY its own lock-down, not assume it.
+# A folder that kept a wide grant is the whole vulnerability, so the
+# installer reads the ACL back and fails if a standard account can
+# still write.
+# -----------------------------------------------------------------
+Check "A21 the installer verifies the lock-down it applies" `
+    ($installer -match 'function Set-NightWatchAcl' -and $installer -match 'Set-NightWatchAcl -Path \$runtimeDir' -and $installer -match 'offenders') "no verification of the applied ACL"
+Check "A21b a failed lock-down is fatal" `
+    ($installer -match 'could not be locked down') "a failed lock-down is only a warning"
+# -----------------------------------------------------------------
+# A22. The UI binary must be built from the source that is installed
+# next to it. The .NET Framework compiler stamps a build time into the
+# output, so two builds of the same source differ byte for byte and a
+# shipped binary can never be compared against a later rebuild.
+# -----------------------------------------------------------------
+Check "A22 the installer builds the UI binary from the installed source" `
+    ($installer -match 'target:winexe' -and $installer -match '\$runtimeCoreCs' -and $installer -match 'Compiling it here, from the NWCore\.cs') "the binary is not built from the installed source"
 Write-Host ""
 Write-Host "--- PART B: live assertions ---" -ForegroundColor Cyan
 Write-Host ""

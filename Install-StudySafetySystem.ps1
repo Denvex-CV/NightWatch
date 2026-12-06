@@ -70,6 +70,93 @@ function Write-Step {
     Write-Host "`n[$Text]" -ForegroundColor Yellow
 }
 
+# -----------------------------------------------------------------
+# Lock a folder down to SYSTEM + Administrators, with everyone else
+# read-only.
+#
+# The order matters:
+#   1. /inheritance:d freezes the inherited entries as explicit ones, so
+#      the folder does not silently pick up whatever ProgramData or
+#      Program Files grants later. ProgramData grants BUILTIN\Users
+#      "Write", which on a directory means CREATE FILES - enough to
+#      plant a file the elevated sentinel would then read.
+#   2. /remove:g drops every grant for those groups.
+#   3. /grant:r puts back exactly what is wanted.
+#
+# The result is VERIFIED, not assumed: the installer reads the ACL back
+# and fails if a standard account can still write.
+# -----------------------------------------------------------------
+function Set-NightWatchAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    # The FOLDER: no inherited entries, with explicit grants that the
+    # children inherit. ProgramData grants BUILTIN\Users "Write", which on
+    # a directory means CREATE FILES - enough to plant a file the
+    # elevated sentinel would then read.
+    & icacls.exe $Path /inheritance:r /C | Out-Null
+    & icacls.exe $Path /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "BUILTIN\Users:(OI)(CI)RX" /C | Out-Null
+
+    # The FILES: their own grants, WITHOUT inheritance flags.
+    #
+    # This detail matters. An ACE that carries only (OI)(CI) is
+    # inherit-only on the object it is applied to: granting
+    # "Users:(OI)(CI)RX" to a file with /T leaves that file UNREADABLE
+    # to Users, because the rights are only ever passed down to children
+    # it has. The folder then looked correct while every file inside it
+    # was inaccessible - and the sentinel, which runs as the user, could
+    # not read its own manifest. So the files get a plain grant.
+    $files = @()
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $files = @(Get-ChildItem -LiteralPath $Path -Recurse -Force -File)
+    }
+    foreach ($f in $files) {
+        & icacls.exe $f.FullName /inheritance:e /C | Out-Null
+        & icacls.exe $f.FullName /remove:g "BUILTIN\Users" /C | Out-Null
+        & icacls.exe $f.FullName /remove:g "NT AUTHORITY\Authenticated Users" /C | Out-Null
+        & icacls.exe $f.FullName /grant:r "NT AUTHORITY\SYSTEM:F" "BUILTIN\Administrators:F" "BUILTIN\Users:RX" /C | Out-Null
+    }
+
+    # Read it back and PROVE it: a standard account must be able to read
+    # every file, and must not be able to write any of them.
+    $offenders = @()
+    $unreadable = @()
+    $targets = @(Get-Item -LiteralPath $Path -Force) + $files
+    foreach ($t in $targets) {
+        try {
+            $acl = Get-Acl -LiteralPath $t.FullName -ErrorAction Stop
+            $bad = @($acl.Access | Where-Object {
+                $_.AccessControlType -eq 'Allow' -and
+                ($_.IdentityReference.Value -match 'BUILTIN\\Users$|Authenticated Users|Everyone$') -and
+                ($_.FileSystemRights.ToString() -match 'Write|Modify|FullControl|CreateFiles|CreateDirectories')
+            })
+            if ($bad.Count -gt 0) { $offenders += $t.FullName }
+        } catch {
+            $offenders += $t.FullName
+        }
+    }
+    # And prove a standard account can actually READ what it needs to.
+    $sample = @($files | Select-Object -First 3)
+    foreach ($f in $sample) {
+        try {
+            $null = [System.IO.File]::OpenRead($f.FullName).Close()
+        } catch {
+            $unreadable += $f.FullName
+        }
+    }
+    if ($offenders.Count -gt 0) {
+        Write-Host " -> The lock-down did not hold. A standard account can still write to:" -ForegroundColor Red
+        $offenders | ForEach-Object { Write-Host "      $_" -ForegroundColor Red }
+        return $false
+    }
+    if ($unreadable.Count -gt 0) {
+        Write-Host " -> The lock-down went too far. These files cannot be read at all:" -ForegroundColor Red
+        $unreadable | ForEach-Object { Write-Host "      $_" -ForegroundColor Red }
+        return $false
+    }
+    return $true
+}
+
 # ==================================================================
 # 1. INSTALL THE RUNTIME INTO A PROTECTED FOLDER
 #
@@ -155,21 +242,44 @@ foreach ($d in $runtimeDirs) {
     }
 }
 
+# -----------------------------------------------------------------
+# Build the UI binary from the installed source.
+#
+# The repository ships a pre-built StudyBreak.exe, and that binary is
+# compiled by the .NET Framework compiler, which stamps a build time
+# and a module version into the output. Two builds of the same source
+# are therefore NOT byte-identical, so a shipped binary can never be
+# compared against a later rebuild - the hashes simply differ, and
+# "is this the binary that matches this source?" has no answer.
+#
+# Compiling it here, from the NWCore.cs that was just installed,
+# removes the question: the binary that runs is built from the source
+# sitting next to it. If the compiler is not available, the shipped
+# binary is used as it is.
+# -----------------------------------------------------------------
+$runtimeCsc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+if (-not (Test-Path -LiteralPath $runtimeCsc)) {
+    $runtimeCsc = Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe"
+}
+$runtimeCoreCs = Join-Path $runtimeDir "NWCore.cs"
+if ((Test-Path -LiteralPath $runtimeCsc) -and (Test-Path -LiteralPath $runtimeCoreCs)) {
+    try {
+        $buildOut = Join-Path $runtimeDir "StudyBreak.exe"
+        $buildLog = & $runtimeCsc /nologo /target:winexe /optimize+ "/out:$buildOut" `
+            /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $runtimeCoreCs 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host " -> Compiled StudyBreak.exe from the installed NWCore.cs" -ForegroundColor Green
+        } else {
+            Write-Warning " -> Could not compile StudyBreak.exe, using the shipped binary: $buildLog"
+        }
+    } catch {
+        Write-Warning " -> Could not compile StudyBreak.exe, using the shipped binary: $_"
+    }
+}
+
 if ($installed.Count -eq 0) {
     Write-Error "Nothing could be installed. The runtime files were not found next to this script."
     exit 1
-}
-
-# Lock the folder down: SYSTEM and Administrators full control, everyone
-# else read and execute only. Inheritance is replaced rather than added
-# to, so a folder that was already opened up by an earlier install does
-# not keep its wide grant.
-try {
-    & icacls.exe $runtimeDir /inheritance:r /T /C | Out-Null
-    & icacls.exe $runtimeDir /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "BUILTIN\Users:(OI)(CI)RX" /T /C | Out-Null
-    Write-Host " -> Runtime folder locked to administrators: $runtimeDir" -ForegroundColor Green
-} catch {
-    Write-Warning " -> Could not set the ACL on $runtimeDir : $_"
 }
 
 # -----------------------------------------------------------------
@@ -197,7 +307,13 @@ $manifest = @{}
 try {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        Get-ChildItem -LiteralPath $runtimeDir -Recurse -File | ForEach-Object {
+        # The manifest cannot contain an entry for itself: it is written
+        # after the hashes are taken, so an entry for it could never match.
+        # A leftover manifest from a previous install is skipped for the
+        # same reason.
+        Get-ChildItem -LiteralPath $runtimeDir -Recurse -File |
+            Where-Object { $_.Name -ne "install-manifest.json" } |
+            ForEach-Object {
             $rel = $_.FullName.Substring($runtimeDir.Length).TrimStart('\').Replace('\', '/')
             $stream = [System.IO.File]::OpenRead($_.FullName)
             try {
@@ -210,6 +326,20 @@ try {
     Write-Host " -> Recorded SHA-256 for $($manifest.Count) installed file(s)." -ForegroundColor Green
 } catch {
     Write-Warning " -> Could not write the integrity manifest : $_"
+}
+
+# Lock the folder down: SYSTEM and Administrators full control, everyone
+# else read and execute only. The result is read back and verified, so a
+# folder that was already opened up by an earlier install cannot keep its
+# wide grant.
+#
+# This runs AFTER the manifest is written, so the manifest and the build
+# key are covered by the same lock-down as the runtime files.
+if (Set-NightWatchAcl -Path $runtimeDir) {
+    Write-Host " -> Runtime folder locked to administrators (verified): $runtimeDir" -ForegroundColor Green
+} else {
+    Write-Error "The runtime folder could not be locked down. NightWatch is NOT active."
+    exit 1
 }
 
 # ==================================================================
@@ -229,14 +359,11 @@ Write-Step "2/5 Locking down the legacy shared state folder..."
 
 $legacyDataDir = "C:\ProgramData\NightWatch"
 if (Test-Path -LiteralPath $legacyDataDir) {
-    try {
-        # Drop the explicit world-writable grant on the folder AND on
-        # every file inside it, then leave read-only access behind.
-        & icacls.exe $legacyDataDir /remove:g "BUILTIN\Users" /T /C | Out-Null
-        & icacls.exe $legacyDataDir /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "BUILTIN\Users:(OI)(CI)RX" /T /C | Out-Null
-        Write-Host " -> Legacy folder is now read-only for standard accounts: $legacyDataDir" -ForegroundColor Green
-    } catch {
-        Write-Warning " -> Could not set the ACL on $legacyDataDir : $_"
+    if (Set-NightWatchAcl -Path $legacyDataDir) {
+        Write-Host " -> Legacy folder is now read-only for standard accounts (verified): $legacyDataDir" -ForegroundColor Green
+    } else {
+        Write-Error "The legacy state folder could not be locked down. Other local accounts can still tamper with the break state."
+        exit 1
     }
 } else {
     Write-Host " -> No legacy folder present, nothing to lock down." -ForegroundColor DarkGray

@@ -3,7 +3,7 @@ NightWatch v0.4 — a security release
 
 This release is the result of a full white-box security audit of NightWatch. Two
 independent audits were run against the source, their findings merged and
-deduplicated, and all 33 distinct findings were fixed. The full report, with the
+deduplicated, and all 36 distinct findings were fixed. The full report, with the
 evidence for every one of them, is in SECURITY-AUDIT-v4.1.md.
 
 What changed for you
@@ -62,6 +62,10 @@ What changed for you
 * The compiled dialog now ships with a build recipe and a SHA256SUMS manifest,
   so the binary you run can be traced back to the source it was built from.
 
+* The installer now reads the ACL back after applying it and fails if a
+  standard account can still write - or if it went too far and made the files
+  unreadable. Both mistakes happened during the first run of the new installer
+  and are now caught by the check.
 Upgrading
 ---------
 

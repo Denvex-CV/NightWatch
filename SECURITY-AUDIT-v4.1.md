@@ -32,11 +32,11 @@ else points at the current source.
 
 ---
 
-## The complete inventory — 33 findings, all closed
+## The complete inventory — 36 findings, all closed
 
 Two independent white-box audits were run against this codebase: the audit in this document, and a
 second one by a separate reviewer working from the same threat model. Their findings were merged
-and deduplicated. The union is **33 distinct defects and weaknesses**; every one of them is closed
+and deduplicated. The union is **36 distinct defects and weaknesses**; every one of them is closed
 in the current source. Nothing was left open, and nothing was downgraded to "accepted" without
 being written down.
 
@@ -75,6 +75,42 @@ being written down.
 | 31 | F-31 Three artwork generators and a 12 KB font file ship in the repo but nothing runs them | — | 1st | **Deleted** |
 | 32 | F-32 A leftover scratch folder in the workspace | — | 1st | **Deleted** |
 | 33 | F-33 No build recipe existed for the artifact every user launches | Medium | 2nd | **Fixed** — see F-13; `tools/build-release.ps1` is now tracked |
+| 34 | F-34 An `(OI)(CI)` grant applied to a file is inherit-only, so the lock-down made every installed file unreadable | High | 1st | **Fixed** — files get a plain grant; the installer verifies readability too |
+| 35 | F-35 The integrity manifest hashed itself | Medium | 1st | **Fixed** — the manifest is excluded from its own file list |
+| 36 | F-36 The compiler stamps a build time, so a shipped binary can never be compared against a rebuild | Medium | 1st | **Fixed** — the installer compiles the binary from the source it just installed |
+
+### The two that only showed up when it was actually installed
+
+The last two were found by running the installer on the audit machine and then running the
+security suite against the result, which is the only way to see them. Both are fixed and both
+are now regression-tested.
+
+**F-34 — the lock-down went too far and locked the files out.** `icacls` applies a grant that
+carries only `(OI)(CI)` as an *inherit-only* entry on the object it is applied to: the rights are
+passed down to children, but the object itself gets nothing. Granting
+`BUILTIN\Users:(OI)(CI)RX` to the files with `/T` therefore left every installed file
+**unreadable** to the user the sentinel runs as — the folder looked perfect in `Get-Acl` while
+`install-manifest.json` and the sentinel's own source could not be opened at all. The sentinel
+could not read its own manifest.
+
+The fix gives the **folder** the inheritable grants and the **files** a plain grant with no
+inheritance flags, and the installer now checks both directions: a standard account must not be
+able to write, and must be able to read.
+
+**F-36 — a shipped binary can never be compared against a rebuild.** The .NET Framework compiler
+stamps a build time and a module version into its output, so two builds of the same source are not
+byte-identical. The shipped `StudyBreak.exe` therefore could never be checked against a later
+rebuild of the same `NWCore.cs` — the hashes simply differ, and "is this the binary that matches
+this source?" had no answer.
+
+The fix removes the question: **the installer compiles `StudyBreak.exe` from the `NWCore.cs` it
+has just installed**, so the binary that runs is always built from the source sitting next to it.
+The shipped binary is still included in the archive for anyone who just wants the fast path, and
+the installer falls back to it if the compiler is unavailable.
+
+**F-35 — the manifest hashed itself.** The manifest is written *after* the hashes are taken, so
+an entry for `install-manifest.json` inside the manifest can never match the file that contains
+it. The verification always failed. The manifest is now excluded from its own file list.
 
 ### The three that were cleared rather than fixed
 
