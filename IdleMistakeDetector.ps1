@@ -639,6 +639,7 @@ foreach ($cand in $stateCandidates) {
         $raw = $rawText | ConvertFrom-Json -ErrorAction Stop
     } catch {
         $raw = $null
+        $rawText = $null
     }
     $parsed = ConvertTo-ValidBreakState $raw
     if ($parsed) {
@@ -701,7 +702,8 @@ if ($clearReason -and $breakSource) {
     if ($breakState) {
         try {
             $nowText = Get-Content -LiteralPath $breakSource -Raw -ErrorAction Stop
-            if ($nowText -ne $breakSourceText) { $stillOurs = $false }
+            if ($null -eq $breakSourceText) { $stillOurs = $false }
+            elseif ($nowText -ne $breakSourceText) { $stillOurs = $false }
         } catch {
             $stillOurs = $false
         }

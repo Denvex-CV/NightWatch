@@ -442,6 +442,89 @@ Write-JsonAtomic -Path '$probe' -Object @{ n = 2 }
         $realBackupWorks = ([System.IO.File]::ReadAllText($dst2) -eq 'NEW')
     } catch { }
     Check "C2 File.Replace with a REAL backup path works" $realBackupWorks "the replace did not take effect"
+    # C3. The compare-and-swap must protect a break the user just
+    # started, and must do so identically under PowerShell 5.1 and 7.
+    #
+    # The swap used to compare the PARSED "Timestamp" field. But
+    # ConvertFrom-Json returns a DateTime under PowerShell 7 and a
+    # String under 5.1, and the comparison was guarded by -is [string],
+    # so under PowerShell 7 both sides were "" and the swap NEVER
+    # detected a change - the exact case it exists for. It now compares
+    # the raw file text, which is identical under both shells.
+    $casState = Join-Path $probeDir 'break_state.json'
+    [System.IO.File]::WriteAllText($casState, ([ordered]@{
+        Active          = $true
+        Timestamp       = '2026-12-06T10:00:00.0000000+05:30'
+        Mode            = 'OnBreak'
+        DurationMinutes = 30
+        ExpiresAt       = (Get-Date).AddMinutes(-1).ToString('o')
+        BootUptimeMs    = 123456
+    } | ConvertTo-Json))
+
+    $casCode = @'
+param([string]$StateFile)
+$raw = $null; $rawText = $null
+try {
+    $rawText = Get-Content -LiteralPath $StateFile -Raw -ErrorAction Stop
+    $raw = $rawText | ConvertFrom-Json -ErrorAction Stop
+} catch { $raw = $null; $rawText = $null }
+$breakState = $null; $breakSource = $null; $breakSourceText = $null
+if ($raw) {
+    $ap = $raw.PSObject.Properties['Active']
+    $up = $raw.PSObject.Properties['BootUptimeMs']
+    $ep = $raw.PSObject.Properties['ExpiresAt']
+    if ($null -ne $ap -and $ap.Value -is [bool] -and $ap.Value -and $null -ne $up -and $null -ne $ep) {
+        $breakState = @{ Active = $ap.Value }
+        $breakSource = $StateFile
+        $breakSourceText = $rawText
+    }
+}
+# THE USER STARTS A NEW BREAK, right here - between the read and the
+# comparison, which is exactly where a click on "Start break" lands.
+[System.IO.File]::WriteAllText($StateFile, ([ordered]@{
+    Active          = $true
+    Timestamp       = '2026-12-06T12:34:56.0000000+05:30'
+    Mode            = 'OnBreak'
+    DurationMinutes = 45
+    ExpiresAt       = (Get-Date).AddMinutes(45).ToString('o')
+    BootUptimeMs    = 123456
+} | ConvertTo-Json))
+$stillOurs = $true
+if ($breakState) {
+    try {
+        $nowText = Get-Content -LiteralPath $breakSource -Raw -ErrorAction Stop
+        if ($null -eq $breakSourceText) { $stillOurs = $false }
+        elseif ($nowText -ne $breakSourceText) { $stillOurs = $false }
+    } catch { $stillOurs = $false }
+}
+if ($stillOurs) { 'WOULD-CLEAR' } else { 'LEFT-ALONE' }
+'@
+    $casProbe = Join-Path $probeDir 'cas_probe.ps1'
+    Set-Content -LiteralPath $casProbe -Value $casCode -Encoding UTF8
+
+    $casResult = $null
+    try { $casResult = & $casProbe -StateFile $casState } catch { }
+    Check "C3 the swap detects a break that changed under it" `
+        ($casResult -eq 'LEFT-ALONE') "the swap decided '$casResult' - it would have clobbered the new break"
+    Check "C3b the new break is still on disk" `
+        ((Get-Content -LiteralPath $casState -Raw) -match '12:34:56') "the new break was overwritten"
+
+    # And the same under PowerShell 7, where the JSON types differ.
+    $ps7 = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($ps7) {
+        $casResult7 = $null
+        [System.IO.File]::WriteAllText($casState, ([ordered]@{
+            Active          = $true
+            Timestamp       = '2026-12-06T10:00:00.0000000+05:30'
+            Mode            = 'OnBreak'
+            DurationMinutes = 30
+            ExpiresAt       = (Get-Date).AddMinutes(-1).ToString('o')
+            BootUptimeMs    = 123456
+        } | ConvertTo-Json))
+        try { $casResult7 = & $ps7.Source -NoProfile -ExecutionPolicy Bypass -File $casProbe -StateFile $casState } catch { }
+        Check "C3c the swap behaves the same under PowerShell 7" `
+            ($casResult7 -eq 'LEFT-ALONE') "under PowerShell 7 the swap decided '$casResult7'"
+    }
 } finally {
     try { Get-ChildItem $probeDir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue } catch {}
     try { Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
